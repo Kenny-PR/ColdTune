@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/workspace/android-sdk}"
 BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-OUT="${OUT:-$HOME/workspace/your_files/coldtune/coldtune-op3-beta-fix-test.apk}"
+OUT="${OUT:-$HOME/workspace/your_files/coldtune/ColdTune-v1.0.1.apk}"
 if ! command -v javac >/dev/null 2>&1 && [ -x "$HOME/workspace/jdk17/bin/javac" ]; then
   export PATH="$HOME/workspace/jdk17/bin:$PATH"
 fi
@@ -18,7 +18,7 @@ mkdir -p build/res
   build/res/res.zip \
   --manifest AndroidManifest.xml \
   --min-sdk-version 31 --target-sdk-version 34 \
-  --version-code 51 --version-name 1.1.1-beta-op3-fix
+  --version-code 54 --version-name 1.0.1
 
 javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d build/classes \
   src/dev/kenjiro/coldtune/TuneEngine.java \
@@ -36,6 +36,8 @@ javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d build/classes 
   src/dev/kenjiro/coldtune/FpsMeter.java \
   src/dev/kenjiro/coldtune/FpsHudService.java \
   src/dev/kenjiro/coldtune/AutoFps.java \
+  src/dev/kenjiro/coldtune/Updater.java \
+  src/dev/kenjiro/coldtune/InstallReceiver.java \
   src/dev/kenjiro/coldtune/MainActivity.java
 
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 31 --output build/dex \

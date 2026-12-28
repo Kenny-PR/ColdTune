@@ -49,6 +49,7 @@ final class Icons {
     static final int TARGET = 26;   // Auto FPS
     static final int MEMORY = 27;   // RAM usage
     static final int HUD = 28;      // FPS HUD overlay
+    static final int DOWNLOAD = 29; // built-in updater
 
     /** Mode index -> icon type. */
     static final int[] MODE_ICON_TYPES = {SNOW, SCALES, BOLT, CHIP, TARGET};
@@ -444,6 +445,20 @@ final class Icons {
                 p.setStyle(Paint.Style.FILL);
                 canvas.drawCircle(cx + 0.62f * u, cy - 0.34f * u,
                         u * 0.09f, p);
+                break;
+            }
+            case DOWNLOAD: {
+                // Arrow dropping into a tray.
+                path.moveTo(cx, cy - 0.85f * u);
+                path.lineTo(cx, cy + 0.28f * u);
+                path.moveTo(cx - 0.38f * u, cy - 0.08f * u);
+                path.lineTo(cx, cy + 0.32f * u);
+                path.lineTo(cx + 0.38f * u, cy - 0.08f * u);
+                path.moveTo(cx - 0.82f * u, cy + 0.42f * u);
+                path.lineTo(cx - 0.82f * u, cy + 0.82f * u);
+                path.lineTo(cx + 0.82f * u, cy + 0.82f * u);
+                path.lineTo(cx + 0.82f * u, cy + 0.42f * u);
+                canvas.drawPath(path, p);
                 break;
             }
             default:

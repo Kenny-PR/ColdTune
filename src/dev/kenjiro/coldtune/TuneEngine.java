@@ -821,44 +821,42 @@ public final class TuneEngine {
      * Mins/modes do not matter: AYN pinning and node permissions differ
      * before/after reboot and between AYN performance settings.
      */
-    /** OP3 baseline-like: coherent caps on real table steps at/below
-     *  hardware stock, GPU on a real step. AYN may cap below cpuinfo
-     *  max (tester policy0 2227200) or another tuner may be present;
-     *  either way current state is captured as restore baseline and
-     *  ColdTune only lowers from it, so there is no UNKNOWN lockout. */
-    private static boolean op3BaselineLike(Snapshot sn) {
-        if (!isOp3() || !tuningSupported()) return false;
+    /** Coherent baseline-like (both chips): caps on real table steps
+     *  at/below hardware stock, GPU on a real step, mins sane, related
+     *  CPUs expected, and not a ColdTune mode. AYN may cap below
+     *  cpuinfo max (OP3 tester policy0 2227200; Portal 2 tester
+     *  policy3 2.71 GHz AYN intermediate cap, 2026-12-28) or another
+     *  tuner may be present; either way current state is captured as
+     *  the Stock restore baseline and ColdTune only lowers from it
+     *  (effective caps/Auto clamp to the baseline), so there is no
+     *  UNKNOWN lockout and Stock restores exactly what was found. */
+    private static boolean coherentBaselineLike(Snapshot sn) {
+        if (!tuningSupported()) return false;
+        if (matchMode(sn.vals) >= 0) return false;
         if (sn.vals[3][1] <= 0 || sn.vals[3][1] > stockGpu()
-                || !listContains(sn.gpuAvail != null ? sn.gpuAvail : OP3_GPU_STEPS,
+                || !listContains(sn.gpuAvail != null ? sn.gpuAvail
+                        : (isOp3() ? OP3_GPU_STEPS : null),
                         sn.vals[3][1])) return false;
         for (int i = 0; i < policyCount(); i++) {
-            if (sn.vals[i][0] <= 0 || sn.vals[i][1] <= 0
-                    || sn.vals[i][0] > sn.vals[i][1]
-                    || sn.vals[i][1] > stockCaps()[i]
-                    || !listContains(sn.avail[i], sn.vals[i][1])) return false;
+            long cap = sn.vals[i][1];
+            long capLimit = stockCaps()[i];
+            if (!isOp3() && i == 2) capLimit = STOCK_PRIME_ALT;
+            if (sn.vals[i][0] <= 0 || cap <= 0
+                    || sn.vals[i][0] > cap
+                    || cap > capLimit
+                    || (!listContains(sn.avail[i], cap)
+                        && cap != STOCK_PRIME_ALT)) return false;
             String rel = sn.related[i] != null
                     ? sn.related[i].trim().replaceAll("\\s+", " ") : "";
             if (!rel.isEmpty() && !relatedExpected()[i].equals(rel)) return false;
         }
         return true;
     }
+    private static boolean op3BaselineLike(Snapshot sn) {
+        return coherentBaselineLike(sn);
+    }
     private static boolean stockLike(Snapshot sn) {
-        if (isOp3()) return op3BaselineLike(sn);
-        if (matchMode(sn.vals) >= 0) return false;
-        if (stockCaps(sn.vals)) return true;
-        long gpuTop = maxOfList(sn.gpuAvail);
-        if (gpuTop > 0 && sn.vals[3][1] != gpuTop) return false;
-        if (sn.vals[3][1] <= 0) return false;
-        for (int i = 0; i < policyCount(); i++) {
-            long top = maxOfList(sn.avail[i]);
-            long expectedTop = Math.max(top, sn.cpuMax[i] > 0 && i > 0 ? sn.cpuMax[i] : top);
-            // policy0 cpuinfo_max is its top step; policy3/7 may read
-            // cpuinfo_max above the scaling table top after boot.
-            if (i == 0) expectedTop = top;
-            if (expectedTop <= 0 || sn.vals[i][1] != expectedTop) return false;
-            if (sn.vals[i][0] > sn.vals[i][1]) return false;
-        }
-        return true;
+        return coherentBaselineLike(sn);
     }
 
     /**
@@ -907,11 +905,11 @@ public final class TuneEngine {
         Detection d = new Detection();
         Snapshot sn = readSnapshot(ctx);
         long[][] vals = sn.vals;
-        if (isOp3() && !s.hasOriginals && op3BaselineLike(sn)) {
+        if (!s.hasOriginals && coherentBaselineLike(sn)) {
             d.kind = Detected.STOCK;
             d.mode = MODE_STOCK;
-            d.detail = "Odin 3 Portal baseline captured from current limits; "
-                    + "Stock restores exactly these values.";
+            d.detail = "Baseline captured from current limits (AYN may cap "
+                    + "below hardware stock); Stock restores exactly these values.";
             if (!APPLY_IN_PROGRESS.get()) {
                 s.activeModeId = "";
                 refreshOriginalsFromStock(s, sn);
@@ -1620,17 +1618,25 @@ public final class TuneEngine {
             } else if (!s.hasOriginals || !s.hasOriginalModes) {
                 return new Result(false, "Auto step refused: originals missing.");
             }
+            // Never raise above the captured baseline (AYN intermediate
+            // caps included): Auto only lowers from what was found.
+            caps = caps.clone();
+            for (int i = 0; i < policyCount(); i++)
+                caps[i] = Math.min(caps[i], s.originals[i * 2 + 1]);
+            gpu = Math.min(gpu, s.originals[6]);
+            final long[] stepCaps = caps;
+            final long stepGpu = gpu;
             File dir = filesDir(ctx);
             if (dir == null) return new Result(false, "No files folder for scripts.");
             boolean wrote = writeTextFile(new File(dir, "apply.sh"),
                     buildApplyCapsScript(dir.getAbsolutePath(), CPUFREQ_DIR,
-                            GPU_NODE, caps, gpu, label, s), sink)
+                            GPU_NODE, stepCaps, stepGpu, label, s), sink)
                     & writeTextFile(new File(dir, "restore.sh"),
                     buildRestoreScript(dir.getAbsolutePath(), CPUFREQ_DIR, GPU_NODE, s), sink);
             if (!wrote) return new Result(false, "Could not write Auto scripts.");
             transactPServer("sh " + dir.getAbsolutePath() + "/apply.sh", sink);
             PollResult pr = pollVerify(ctx, 2000,
-                    x -> capsMismatch(caps, gpu, x.vals, x.modes));
+                    x -> capsMismatch(stepCaps, stepGpu, x.vals, x.modes));
             sink.log(sampleLine("muestra " + label + " verificada en "
                     + pr.elapsedMs + " ms", pr.sn.vals, pr.sn.modes));
             String mismatch = pr.mismatch;
@@ -1638,7 +1644,7 @@ public final class TuneEngine {
                 s.activeModeId = AUTO_ID;
                 persistState(ctx, s);
                 sink.log("VEREDICTO: " + label + " aplicado y verificado.");
-                scheduleRepinCheck(ctx, generation, caps, gpu, label,
+                scheduleRepinCheck(ctx, generation, stepCaps, stepGpu, label,
                         AUTO_ID, sink);
                 return new Result(true, label + " active and verified.");
             }
@@ -1697,7 +1703,7 @@ public final class TuneEngine {
             Detection d = detect(ctx, s);
             s = loadState(ctx);
             if (d.kind == Detected.STOCK && s.hasOriginals && s.hasOriginalModes) {
-                sink.log("Stock baseline captured from current OP3 limits; "
+                sink.log("Stock baseline captured from current limits; "
                         + "restore is a verified no-op to that baseline.");
             } else {
             String msg = "No hay originales registrados para restaurar. Reinicia la consola "

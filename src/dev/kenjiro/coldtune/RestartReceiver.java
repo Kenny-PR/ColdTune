@@ -5,30 +5,42 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.SystemClock;
 
 /**
- * Watchdog for Cache Guard survival (Kenjiro 2026-12-28: DroidDeck
- * memory pressure killed the ColdTune process and he could not see
- * what happened). While Cache Guard is on, ColdTuneService arms a
- * one-shot alarm; each firing checks the persisted heartbeat and
- * revives the foreground service if the process died, then re-arms.
- * Inexact window alarm: no exact-alarm permission, no wakeup spam.
- * Android may still refuse a background foreground-service start;
- * that refusal is logged, and the accessibility service rebind +
- * panel open are the other two revival paths.
+ * Watchdog for survival under RAM pressure. Two cases share it:
+ * Cache Guard on (DroidDeck kill, 2026-12-28) and Quick Panel on
+ * (tester 2026-12-28: GameNative at 6-6.5 GB used, M1/M2 dead,
+ * panel returning seconds later then dying again — LMK killing the
+ * process, accessibility rebind reviving it, repeat).
+ *
+ * While either is on, ColdTuneService keeps a lightweight foreground
+ * service (the real protection: normal Android oom priority, never
+ * a hand-written negative oom_score_adj that could kill the game)
+ * and beats a persisted heartbeat every 5 s. This alarm checks
+ * every ~10 s and revives the service if the heartbeat is stale or
+ * the service instance is gone, then re-arms. Inexact window alarm:
+ * no exact-alarm permission, no wakeup spam. Android may still
+ * refuse a background foreground-service start; that refusal is
+ * logged, and accessibility rebind + panel open + app resume are
+ * the other revival paths.
  */
 public class RestartReceiver extends BroadcastReceiver {
 
     static final String ACTION_WATCHDOG = "dev.kenjiro.coldtune.WATCHDOG";
-    private static final long INTERVAL_MS = 60_000;
-    private static final long STALE_MS = 90_000;
+    private static final long INTERVAL_MS = 10_000;
+    private static final long STALE_MS = 12_000;
+
+    static boolean needed(Context ctx) {
+        return CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx);
+    }
 
     static void arm(Context ctx) {
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
         am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + INTERVAL_MS, 30_000,
+                SystemClock.elapsedRealtime() + INTERVAL_MS, 5_000,
                 pending(ctx));
     }
 
@@ -45,19 +57,34 @@ public class RestartReceiver extends BroadcastReceiver {
     }
 
     @Override public void onReceive(Context ctx, Intent intent) {
-        if (!CacheGuard.isEnabled(ctx)) return;
+        if (!needed(ctx)) { disarm(ctx); return; }
         long beat = CacheGuard.heartbeatMs(ctx);
         long age = System.currentTimeMillis() - beat;
-        if (beat == 0 || age > STALE_MS || !CacheGuard.watching) {
+        boolean dead = !ColdTuneService.running
+                || beat == 0 || age > STALE_MS
+                || (CacheGuard.isEnabled(ctx) && !CacheGuard.watching);
+        if (dead) {
             try {
                 ColdTuneService.refresh(ctx);
             } catch (Exception e) {
-                TuneEngine.saveActionLog(ctx,
-                        "Cache Guard watchdog: revive refused ("
-                                + e.getClass().getSimpleName()
-                                + "); panel open / accessibility rebind will retry.");
+                appendLog(ctx, "Survival watchdog: revive refused ("
+                        + e.getClass().getSimpleName()
+                        + "); accessibility rebind / panel open / app "
+                        + "resume will retry.");
             }
         }
         arm(ctx);
+    }
+
+    /** Append to the persisted report log without erasing history. */
+    private static void appendLog(Context ctx, String line) {
+        SharedPreferences prefs =
+                ctx.getSharedPreferences("coldtune", Context.MODE_PRIVATE);
+        String prev = prefs.getString("lastActionLog", "");
+        String next = (prev == null ? "" : prev) + line + "\n";
+        if (next.length() > 48 * 1024) {
+            next = next.substring(next.length() - 48 * 1024);
+        }
+        prefs.edit().putString("lastActionLog", next).apply();
     }
 }

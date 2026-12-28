@@ -12,7 +12,7 @@ controlled steps so games can run cooler and quieter — without root.
 One tap applies a mode, Stock restores your original limits exactly, and
 every apply is verified by reading the values back from the device.
 
-> **Beta note (v1.1.1-beta-op3-fix):** Odin 3 Portal (CQ8725S) support is
+> **Beta note (v1.0.1):** Odin 3 Portal (CQ8725S) support is
 > experimental and unconfirmed on real hardware until a tester verifies it.
 > Portal 2 (QCS8550) values are unchanged. On unknown chips, tuning modes
 > are disabled; the panel, fan, LED and RAM tools still work.
@@ -66,8 +66,9 @@ Press M1 or M2 anywhere — home screen or inside a game:
   ColdTune itself, the app you are currently in, and essential system
   parts — then reports how many apps closed and how much memory was
   actually freed, measured, not promised.
-- **Cache Guard** (off by default) watches memory pressure and frees clean
-  file cache before games run out of room.
+- **Cache Guard** (off by default) watches memory pressure every 2 s and
+  frees clean file cache early and gently, before games run out of room
+  or Android starts killing background apps.
 
 ### Make it yours
 
@@ -81,6 +82,14 @@ Press M1 or M2 anywhere — home screen or inside a game:
 - Quick Settings tile showing the real active mode; tap to cycle modes.
 - Optional reapply on boot. Persistent notification with Restore Stock
   while a mode is active.
+- Built-in updater: Settings, Check for updates (GitHub releases,
+  Stable or Beta channel, daily auto-check). Downloads are verified
+  and Android confirms every install.
+
+Current release: **v1.0.1** (versionCode: 54). Includes the built-in
+updater, stronger RAM survival, earlier Cache Guard, AYN
+intermediate-cap baseline handling, and experimental Odin 3 Portal
+support.
 
 ## Requirements
 
@@ -109,7 +118,7 @@ Android SDK (platform 34, build-tools 34.0.0).
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
 ./build.sh
-# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.0.apk
+# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.1.apk
 # Override the output path with OUT=/path/to/ColdTune.apk ./build.sh
 ```
 

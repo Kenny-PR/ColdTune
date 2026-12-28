@@ -235,11 +235,74 @@ public class QuickPanelService extends AccessibilityService {
         reviveGuard("accessibility rebind");
     }
 
+    /** Revive the survival foreground service (Quick Panel and/or
+     *  Cache Guard). Called on accessibility rebind — the system's
+     *  own revival after an LMK kill — on every M1/M2 press, and on
+     *  panel open, so a dead service is restarted at the first
+     *  moment the user reaches for the panel. */
     private void reviveGuard(String why) {
-        if (CacheGuard.isEnabled(this) && !CacheGuard.watching) {
+        if ((ColdTuneService.panelSurvival(this)
+                || CacheGuard.isEnabled(this))
+                && !ColdTuneService.running) {
             try { ColdTuneService.refresh(this); }
             catch (Exception ignored) { }
         }
+    }
+
+    /** Shed the closed panel's views under memory pressure. The
+     *  panel rebuilds from scratch on every open, so dropping the
+     *  hierarchy costs nothing and shrinks our footprint exactly
+     *  when LMK is choosing victims. Never touches an open panel. */
+    static void trimMemory() {
+        QuickPanelService s = instance;
+        if (s != null) s.handler.post(s::trimMemoryNow);
+    }
+
+    private void trimMemoryNow() {
+        if (panelOpen || closing) return;
+        stopFps();
+        fpsMeter = null;
+        rootView = null;
+        scrimView = null;
+        panelView = null;
+        ring = null;
+        mainScroll = null;
+        fanView = null;
+        paletteView = null;
+        autoCardSub = null;
+        headerClockView = null;
+        bigTempView = null;
+        heroMetaView = null;
+        heroDotsView = null;
+        fpsView = null;
+        heroRamView = null;
+        ledRowValue = null;
+        hudButton = null;
+        hudButtonIcon = null;
+        hudButtonLabel = null;
+        ledMenuRow = null;
+        fanMenuRow = null;
+        fanRowValue = null;
+        fanTitleIcon = null;
+        headerBatteryView = null;
+        ledPreview = null;
+        ledRgbText = null;
+        statusView = null;
+        applyingAnimator = null;
+        panelSections.clear();
+        java.util.Arrays.fill(modeRows, null);
+        java.util.Arrays.fill(checkViews, null);
+        java.util.Arrays.fill(modeIconViews, null);
+        java.util.Arrays.fill(fanRows, null);
+        java.util.Arrays.fill(fanChecks, null);
+        java.util.Arrays.fill(ledBars, null);
+        java.util.Arrays.fill(ledBarValues, null);
+        java.util.Arrays.fill(swatchViews, null);
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_MODERATE) trimMemoryNow();
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
@@ -278,6 +341,14 @@ public class QuickPanelService extends AccessibilityService {
     @Override public void onDestroy() {
         closePanelNow();
         if (instance == this) instance = null;
+        // If we are being torn down under pressure while the panel
+        // is enabled, leave the watchdog armed: the alarm and the
+        // accessibility rebind race to revive us.
+        if (ColdTuneService.panelSurvival(this)
+                || CacheGuard.isEnabled(this)) {
+            CacheGuard.beat(this);
+            RestartReceiver.arm(this);
+        }
         super.onDestroy();
     }
 
@@ -297,6 +368,7 @@ public class QuickPanelService extends AccessibilityService {
             return false;
         }
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            reviveGuard("M1/M2 press");
             handler.post(this::togglePanel);
         }
         return true; // consume DOWN+UP so the game never sees M1/M2
@@ -412,6 +484,26 @@ public class QuickPanelService extends AccessibilityService {
         handler.removeCallbacks(ticker);
         if (applyingAnimator != null) { applyingAnimator.cancel(); applyingAnimator = null; }
         for (View sec : panelSections) sec.animate().cancel();
+        autoCardSub = null;
+        headerClockView = null;
+        bigTempView = null;
+        heroMetaView = null;
+        heroDotsView = null;
+        fpsView = null;
+        heroRamView = null;
+        ledRowValue = null;
+        hudButton = null;
+        hudButtonIcon = null;
+        hudButtonLabel = null;
+        ledMenuRow = null;
+        fanMenuRow = null;
+        fanRowValue = null;
+        fanTitleIcon = null;
+        headerBatteryView = null;
+        ledPreview = null;
+        ledRgbText = null;
+        statusView = null;
+        applyingAnimator = null;
         panelSections.clear();
         prevActiveMode = -2;
         lastModeLine = "";
@@ -859,6 +951,26 @@ public class QuickPanelService extends AccessibilityService {
         stack.addView(fanView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        autoCardSub = null;
+        headerClockView = null;
+        bigTempView = null;
+        heroMetaView = null;
+        heroDotsView = null;
+        fpsView = null;
+        heroRamView = null;
+        ledRowValue = null;
+        hudButton = null;
+        hudButtonIcon = null;
+        hudButtonLabel = null;
+        ledMenuRow = null;
+        fanMenuRow = null;
+        fanRowValue = null;
+        fanTitleIcon = null;
+        headerBatteryView = null;
+        ledPreview = null;
+        ledRgbText = null;
+        statusView = null;
+        applyingAnimator = null;
         panelSections.clear();
         for (int i = 0; i < content.getChildCount(); i++) {
             panelSections.add(content.getChildAt(i));

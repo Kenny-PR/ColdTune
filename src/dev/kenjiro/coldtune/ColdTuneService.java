@@ -43,6 +43,23 @@ public class ColdTuneService extends Service {
     public static final String ACTION_GUARD = "dev.kenjiro.coldtune.GUARD";
     public static final String ACTION_GUARD_OFF = "dev.kenjiro.coldtune.GUARD_OFF";
     public static final String ACTION_AUTO = "dev.kenjiro.coldtune.AUTO";
+    public static final String ACTION_PANEL_OFF = "dev.kenjiro.coldtune.PANEL_OFF";
+
+    /** True while this service instance is alive; the watchdog reads
+     *  it (same process) plus the persisted heartbeat (after death). */
+    static volatile boolean running;
+
+    /** RAM-survival (tester 2026-12-28, GameNative 6-6.5 GB used):
+     *  the Quick Panel alone must keep a lightweight foreground
+     *  service, or the process is only an accessibility listener and
+     *  LMK kills it first under memory pressure — M1/M2 then do
+     *  nothing until the system rebinds accessibility. A foreground
+     *  service lowers oom_score_adj through the normal Android
+     *  mechanism; we never write a negative adj ourselves, which
+     *  could push the kill onto the game. */
+    static boolean panelSurvival(Context ctx) {
+        return QuickPanel.isEnabled(ctx) && QuickPanel.ready(ctx);
+    }
     public static final String EXTRA_MODE = "mode";
     public static final String EXTRA_WAIT_PSERVER = "waitPServer";
     private static final String CHANNEL_ID = "coldtune_activo";
@@ -55,6 +72,13 @@ public class ColdTuneService extends Service {
     private int foregroundMode = TuneEngine.MODE_STOCK;
     private volatile boolean watcherRunning;
     private Thread watcherThread;
+    private final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
+    private final Runnable heartbeat = new Runnable() {
+        @Override public void run() {
+            CacheGuard.beat(ColdTuneService.this);
+            heartbeatHandler.postDelayed(this, 5_000);
+        }
+    };
 
     public static void start(Context ctx, int mode) {
         Intent i = new Intent(ctx, ColdTuneService.class);
@@ -103,17 +127,21 @@ public class ColdTuneService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        running = true;
+        heartbeatHandler.post(heartbeat);
         // Survival evidence: if the previous process died while Cache
         // Guard was on, the heartbeat gap + system exit reason land in
         // Copy report instead of silence (DroidDeck kill, 2026-12-28).
-        if (CacheGuard.isEnabled(this)) {
+        if (CacheGuard.isEnabled(this) || panelSurvival(this)) {
             long beat = CacheGuard.heartbeatMs(this);
             long gapS = beat > 0
                     ? (System.currentTimeMillis() - beat) / 1000 : -1;
             CacheGuard.sessionDrops = Math.max(CacheGuard.sessionDrops,
                     CacheGuard.persistedDrops(this));
             logSink().log("ColdTune service started (pid " + Process.myPid()
-                    + ", oom_score_adj " + ownOomAdj() + "). Cache Guard on; "
+                    + ", oom_score_adj " + ownOomAdj() + "). "
+                    + (CacheGuard.isEnabled(this) ? "Cache Guard on; "
+                            : "Quick panel survival on; ")
                     + (gapS >= 0
                             ? "last heartbeat " + gapS + " s ago."
                             : "no previous heartbeat."));
@@ -174,8 +202,8 @@ public class ColdTuneService extends Service {
     @Override public void onTaskRemoved(Intent rootIntent) {
         // Swiping the app away must not silently kill Cache Guard:
         // log it and let the watchdog revive the service.
-        if (CacheGuard.isEnabled(this)) {
-            logSink().log("App task removed while Cache Guard on; "
+        if (CacheGuard.isEnabled(this) || panelSurvival(this)) {
+            logSink().log("App task removed while survival service on; "
                     + "watchdog will revive the service.");
             CacheGuard.beat(this);
             RestartReceiver.arm(this);
@@ -187,6 +215,13 @@ public class ColdTuneService extends Service {
         ensureChannel();
         if (CacheGuard.isEnabled(this)) startWatcher();
         String action = intent != null ? intent.getAction() : null;
+        if (ACTION_PANEL_OFF.equals(action)) {
+            QuickPanel.setEnabled(this, false);
+            QuickPanelService.closeIfOpen();
+            startForegroundWith(persistedMode(), null);
+            refreshForeground();
+            return START_STICKY;
+        }
         if (ACTION_GUARD_OFF.equals(action)) {
             CacheGuard.setEnabled(this, false);
             startForegroundWith(persistedMode(), null);
@@ -278,6 +313,7 @@ public class ColdTuneService extends Service {
      */
     private Notification buildNotification(int mode, String overrideText, String title) {
         boolean guard = CacheGuard.isEnabled(this);
+        boolean panel = panelSurvival(this);
         boolean auto = mode == TuneEngine.MODE_AUTO;
         boolean modeActive = (mode >= 0 && mode < 3) || auto;
         if (title == null) {
@@ -285,7 +321,8 @@ public class ColdTuneService extends Service {
                     ? "ColdTune · Auto " + AutoFps.target(this) + " FPS"
                     : modeActive
                     ? "ColdTune · " + ModeController.modeName(mode) + " active"
-                    : "ColdTune · Cache Guard";
+                    : guard ? "ColdTune · Cache Guard"
+                    : "ColdTune · Quick panel ready";
         }
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -313,6 +350,9 @@ public class ColdTuneService extends Service {
                     + TuneEngine.modeGpu(mode) / 1_000_000
                     + " MHz. Stays until Stock or restart.";
             if (guard) body += " " + CacheGuard.statusShort() + ".";
+        } else if (!guard && panel) {
+            body = "M1 or M2 opens the panel in game. Kept alive so "
+                    + "it still answers when memory is nearly full.";
         } else {
             body = CacheGuard.sessionDrops > 0
                     ? "Watching memory while you play. "
@@ -350,6 +390,13 @@ public class ColdTuneService extends Service {
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
             b.addAction(new Notification.Action.Builder(
                     null, "Turn off", offPi).build());
+        } else if (panel) {
+            Intent off = new Intent(this, ColdTuneService.class);
+            off.setAction(ACTION_PANEL_OFF);
+            PendingIntent offPi = PendingIntent.getService(this, 5, off,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder(
+                    null, "Turn off panel", offPi).build());
         }
         return b.build();
     }
@@ -375,11 +422,13 @@ public class ColdTuneService extends Service {
      */
     private void refreshForeground() {
         boolean guard = CacheGuard.isEnabled(this);
+        boolean panel = panelSurvival(this);
         boolean auto = AutoFps.isEnabled(this);
         int mode = persistedMode();
         foregroundMode = mode;
-        if (guard) { startWatcher(); RestartReceiver.arm(this); }
-        else { stopWatcher(); RestartReceiver.disarm(this); }
+        if (guard) startWatcher(); else stopWatcher();
+        if (guard || panel) RestartReceiver.arm(this);
+        else RestartReceiver.disarm(this);
         if (auto) {
             AutoFps.start(this, logSink(), () ->
                     new Handler(Looper.getMainLooper()).post(
@@ -387,7 +436,7 @@ public class ColdTuneService extends Service {
         } else {
             AutoFps.stop();
         }
-        if (mode < 3 || mode == TuneEngine.MODE_AUTO || guard) {
+        if (mode < 3 || mode == TuneEngine.MODE_AUTO || guard || panel) {
             startForegroundWith(mode, null);
         } else {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -401,8 +450,8 @@ public class ColdTuneService extends Service {
         CacheGuard.watching = true;
         watcherThread = new Thread(this::watchLoop, "coldtune-cache-guard");
         watcherThread.start();
-        logSink().log("Cache Guard on: watching MemFree/Cached every 3 s "
-                + "(screen on only, 15 s minimum between drops).");
+        logSink().log("Cache Guard on: watching MemFree/Cached every 2 s "
+                + "(screen on only, earlier gentler drops, 30 s gentle cooldown).");
     }
 
     private synchronized void stopWatcher() {
@@ -416,9 +465,22 @@ public class ColdTuneService extends Service {
                 + CacheGuard.sessionDrops + " drops this session).");
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // Shed what we can before LMK chooses us: cap the in-memory
+        // log and drop the closed panel's view hierarchy. The game
+        // keeps its memory; we only shrink ourselves.
+        if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
+            synchronized (actionLog) { capActionLogLocked(); }
+            QuickPanelService.trimMemory();
+        }
+    }
+
     @Override public void onDestroy() {
+        running = false;
+        heartbeatHandler.removeCallbacks(heartbeat);
         AutoFps.stop();
-        boolean guard = CacheGuard.isEnabled(this);
+        boolean guard = CacheGuard.isEnabled(this) || panelSurvival(this);
         watcherRunning = false;
         CacheGuard.watching = false;
         Thread wt = watcherThread;
@@ -427,8 +489,8 @@ public class ColdTuneService extends Service {
         if (guard) {
             // Destroyed while guard still on = system pressure or task
             // removal, not user intent. Leave evidence + watchdog.
-            logSink().log("ColdTune service destroyed while Cache Guard "
-                    + "still on; watchdog armed for revival.");
+            logSink().log("ColdTune service destroyed while survival "
+                    + "still needed; watchdog armed for revival.");
             CacheGuard.beat(this);
             RestartReceiver.arm(this);
         }
@@ -455,7 +517,7 @@ public class ColdTuneService extends Service {
             }
             if (!watcherRunning || !CacheGuard.isEnabled(this)) break;
             long beatNow = System.currentTimeMillis();
-            if (beatNow - lastBeatMs >= 15_000) {
+            if (beatNow - lastBeatMs >= 5_000) {
                 lastBeatMs = beatNow;
                 CacheGuard.beat(this);
             }
@@ -524,6 +586,18 @@ public class ColdTuneService extends Service {
     }
 
     private boolean actionLogLoaded;
+    private static final SimpleDateFormat LOG_TIME =
+            new SimpleDateFormat("HH:mm:ss", Locale.US);
+    private static final int ACTION_LOG_MAX = 48 * 1024;
+
+    /** Keep the log bounded: under RAM pressure an ever-growing
+     *  StringBuilder + full rewrite per line works against us. */
+    private void capActionLogLocked() {
+        if (actionLog.length() <= ACTION_LOG_MAX) return;
+        int cut = actionLog.length() - ACTION_LOG_MAX;
+        int nl = actionLog.indexOf("\n", cut);
+        actionLog.delete(0, nl >= 0 ? nl + 1 : cut);
+    }
 
     private TuneEngine.LogSink logSink() {
         return line -> {
@@ -540,8 +614,9 @@ public class ColdTuneService extends Service {
                     }
                 }
                 actionLog.append('[')
-                        .append(new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()))
+                        .append(LOG_TIME.format(new Date()))
                         .append("] ").append(line).append('\n');
+                capActionLogLocked();
                 TuneEngine.saveActionLog(this, actionLog.toString());
             }
         };

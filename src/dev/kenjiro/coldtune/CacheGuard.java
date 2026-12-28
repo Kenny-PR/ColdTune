@@ -19,11 +19,16 @@ import java.util.Locale;
  * MemFree + Cached from /proc/meminfo, tracks cache accumulated since
  * the last drop (residual cache left behind by a drop is treated as
  * in-use code and never chased again), and drops clean cache through
- * the proven PServer channel when an 8 GB rule fires:
- *   free < 1.25 GB and new cache >  384 MB
- *   free <  512 MB and new cache >= 128 MB
- *   free <  192 MB and new cache >=  64 MB
- * Minimum 15 s between drops. Only clean file copies are released;
+ * the proven PServer channel when an 8 GB rule fires. Tester log
+ * 2026-12-28 (GameNative, 6.5 GB used) showed drops landing AFTER
+ * LOW MEMORY kills had already started, so v1.0.1 acts earlier and
+ * gentler, before the kill line, with a longer gentle cooldown so
+ * repeated drops do not force file re-reads:
+ *   free < 1.75 GB and new cache >  512 MB  (gentle, 30 s cooldown)
+ *   free < 1.00 GB and new cache >= 256 MB  (gentle, 30 s cooldown)
+ *   free <  512 MB and new cache >=  96 MB  (firm,   15 s cooldown)
+ *   free <  192 MB and new cache >=  32 MB  (critical, 8 s cooldown)
+ * Only clean file copies are released;
  * originals stay in storage, so no data can be lost. No app killing
  * (that is RAM Clear), no zram/LMK/watermark changes.
  */
@@ -32,17 +37,21 @@ final class CacheGuard {
     private static final String PREFS = "coldtune_prefs";
     private static final String KEY_ENABLED = "cacheGuard";
 
-    static final long POLL_MS = 3000;
-    static final long COOLDOWN_MS = 15000;
+    static final long POLL_MS = 2000;
+    static final long COOLDOWN_MS = 30000;
+    static final long FIRM_COOLDOWN_MS = 15000;
+    static final long CRITICAL_COOLDOWN_MS = 8000;
 
     // 8 GB rules (KB). Thresholds scaled for the 8 GB package in the
     // studied script; benefit on this Portal is plausible, not proven.
-    private static final long FREE_RULE1_KB = 1280L * 1024; // 1.25 GB
-    private static final long NEW_RULE1_KB = 384L * 1024;
-    private static final long FREE_RULE2_KB = 512L * 1024;
-    private static final long NEW_RULE2_KB = 128L * 1024;
-    private static final long FREE_RULE3_KB = 192L * 1024;
-    private static final long NEW_RULE3_KB = 64L * 1024;
+    private static final long FREE_RULE1_KB = 1792L * 1024; // 1.75 GB
+    private static final long NEW_RULE1_KB = 512L * 1024;
+    private static final long FREE_RULE2_KB = 1024L * 1024; // 1.00 GB
+    private static final long NEW_RULE2_KB = 256L * 1024;
+    private static final long FREE_RULE3_KB = 512L * 1024;
+    private static final long NEW_RULE3_KB = 96L * 1024;
+    private static final long FREE_RULE4_KB = 192L * 1024;
+    private static final long NEW_RULE4_KB = 32L * 1024;
 
     /** Session stats for the Settings subtitle / notification. */
     static volatile int sessionDrops;
@@ -60,7 +69,7 @@ final class CacheGuard {
     static void setEnabled(Context ctx, boolean on) {
         SharedPreferences.Editor ed = ctx.getSharedPreferences(
                 PREFS, Context.MODE_PRIVATE).edit();
-        ed.putBoolean(KEY_ENABLED, on).apply();
+        ed.putBoolean(KEY_ENABLED, on).commit();
     }
 
     // Reused buffers: the 3 s poll must not churn allocations, which
@@ -113,7 +122,7 @@ final class CacheGuard {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
                 .putLong(KEY_HEARTBEAT, System.currentTimeMillis())
                 .putInt(KEY_SESSION_DROPS, sessionDrops)
-                .apply();
+                .commit();
     }
 
     static int persistedDrops(Context ctx) {
@@ -128,8 +137,14 @@ final class CacheGuard {
     static int ruleFor(long freeKb, long newCacheKb,
                        long nowMs, long lastDropMs) {
         if (freeKb < 0 || newCacheKb < 0) return 0;
-        if (lastDropMs > 0 && nowMs - lastDropMs < COOLDOWN_MS) return 0;
-        if (freeKb < FREE_RULE3_KB && newCacheKb >= NEW_RULE3_KB) return 3;
+        long since = lastDropMs > 0 ? nowMs - lastDropMs : Long.MAX_VALUE;
+        // Critical pressure may re-drop sooner; gentle rules wait
+        // longer so cache is freed early, not chased repeatedly.
+        if (freeKb < FREE_RULE4_KB && newCacheKb >= NEW_RULE4_KB
+                && since >= CRITICAL_COOLDOWN_MS) return 4;
+        if (freeKb < FREE_RULE3_KB && newCacheKb >= NEW_RULE3_KB
+                && since >= FIRM_COOLDOWN_MS) return 3;
+        if (since < COOLDOWN_MS) return 0;
         if (freeKb < FREE_RULE2_KB && newCacheKb >= NEW_RULE2_KB) return 2;
         if (freeKb < FREE_RULE1_KB && newCacheKb > NEW_RULE1_KB) return 1;
         return 0;

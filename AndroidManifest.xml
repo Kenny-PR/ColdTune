@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.kenjiro.coldtune"
-    android:versionCode="51"
-    android:versionName="1.1.1-beta-op3-fix">
+    android:versionCode="54"
+    android:versionName="1.0.1">
 
     <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="34" />
 
@@ -17,6 +17,10 @@
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
     <!-- RAM Clear: normal permission, kill background processes only. -->
     <uses-permission android:name="android.permission.KILL_BACKGROUND_PROCESSES" />
+    <!-- Built-in updater: GitHub releases check/download only, no
+         tracking. Install always needs the system confirmation. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="ColdTune"
@@ -45,7 +49,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Keeps the active ColdTune limit mode and Cache Guard memory watcher visible, and lets you restore Stock from the notification" />
+                android:value="Keeps the M1/M2 quick panel, active limit mode and Cache Guard alive under memory pressure, and lets you restore Stock from the notification" />
         </service>
         <service
             android:name=".FpsHudService"
@@ -80,6 +84,9 @@
                 android:name="android.accessibilityservice"
                 android:resource="@xml/quick_panel_accessibility" />
         </service>
+        <receiver
+            android:name=".InstallReceiver"
+            android:exported="false" />
         <receiver
             android:name=".RestartReceiver"
             android:exported="false" />

@@ -21,7 +21,7 @@ public class BootReceiver extends BroadcastReceiver {
                 && !"com.htc.intent.action.QUICKBOOT_POWERON".equals(action)) {
             return;
         }
-        if (CacheGuard.isEnabled(ctx)) {
+        if (CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx)) {
             try { ColdTuneService.refresh(ctx); } catch (Exception ignored) { }
         }
         if (!ModeController.isBootReapply(ctx)) return;

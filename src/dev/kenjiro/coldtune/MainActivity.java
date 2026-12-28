@@ -48,6 +48,7 @@ import android.view.animation.PathInterpolator;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -102,6 +103,17 @@ public class MainActivity extends Activity {
     private LinearLayout settingsSheet;  // gear settings panel
     private LinearLayout themeSheet;     // theme picker sheet
     private LinearLayout aboutSheet;     // premium About sheet
+    private LinearLayout updateSheet;    // built-in updater sheet
+    private TextView updateRowSubtitle;
+    private TextView autoCheckToggleValue;
+    private TextView channelValue;
+    private TextView updateStatusText;
+    private TextView updateNotesText;
+    private ProgressBar updateProgress;
+    private Button updateActionBtn;
+    private Button updateCloseBtn;
+    private Updater.Release pendingRelease;
+    private boolean updateBusy;
     private GaugeView aboutGauge;
     private Button aboutCloseBtn;
     private final LinearLayout[] themeCards = new LinearLayout[5];
@@ -225,7 +237,8 @@ public class MainActivity extends Activity {
     private boolean isInSheet(View v) {
         View p = v;
         while (p != null) {
-            if (p == settingsSheet || p == themeSheet || p == aboutSheet) return true;
+            if (p == settingsSheet || p == themeSheet || p == aboutSheet
+                    || p == updateSheet) return true;
             android.view.ViewParent parent = p.getParent();
             p = parent instanceof View ? (View) parent : null;
         }
@@ -260,6 +273,7 @@ public class MainActivity extends Activity {
     private View sheetDefaultFocus() {
         if (activeSheet == themeSheet) return themeCards[Theme.index()];
         if (activeSheet == aboutSheet) return aboutCloseBtn;
+        if (activeSheet == updateSheet) return updateActionBtn;
         return settingsCloseBtn;
     }
 
@@ -671,6 +685,13 @@ public class MainActivity extends Activity {
         aboutSheet.setVisibility(View.INVISIBLE);
         root.addView(aboutSheet, aboutLp);
 
+        buildUpdateSheet();
+        FrameLayout.LayoutParams updateLp = new FrameLayout.LayoutParams(dp(640),
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        updateLp.topMargin = dp(14);
+        updateSheet.setVisibility(View.INVISIBLE);
+        root.addView(updateSheet, updateLp);
+
         buildSetupOverlay();
         root.addView(setupOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -939,7 +960,15 @@ public class MainActivity extends Activity {
         // ColdTune is in front now: a game left behind is no longer
         // the current foreground, so Clear RAM may close it.
         QuickPanelService.noteCurrentTop(getPackageName());
+        // App resume is a revival path: if LMK killed the survival
+        // service while playing, restart it now that we are front.
+        if (ColdTuneService.panelSurvival(this)
+                || CacheGuard.isEnabled(this)) {
+            try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
+        }
         refreshQuickPanelRows(); // permission status after system settings
+        refreshUpdateRows();
+        maybeAutoCheckUpdates();
         refreshCacheGuardRow(); // drop stats after playing
         refreshFpsHudRow(); // HUD may have been toggled in panel
         if (setupVisible) {
@@ -975,6 +1004,7 @@ public class MainActivity extends Activity {
             if (settingsSheet != null) settingsSheet.setVisibility(View.INVISIBLE);
             if (themeSheet != null) themeSheet.setVisibility(View.INVISIBLE);
             if (aboutSheet != null) aboutSheet.setVisibility(View.INVISIBLE);
+            if (updateSheet != null) updateSheet.setVisibility(View.INVISIBLE);
             settingsScrim.setVisibility(View.GONE);
             gearBtn.setRotation(0f);
             if (sheetRing != null) sheetRing.reset();
@@ -1201,6 +1231,9 @@ public class MainActivity extends Activity {
                 sheetAnimating = false;
                 if (panel == themeSheet) {
                     themeCards[Theme.index()].requestFocus();
+                } else if (panel == updateSheet) {
+                    refreshUpdateSheet();
+                    if (updateActionBtn != null) updateActionBtn.requestFocus();
                 } else if (panel == aboutSheet) {
                     if (aboutGauge != null) aboutGauge.sweep();
                     if (aboutCloseBtn != null) aboutCloseBtn.requestFocus();
@@ -1454,6 +1487,7 @@ public class MainActivity extends Activity {
         if (QuickPanel.isEnabled(this) && QuickPanel.ready(this)) {
             QuickPanel.setEnabled(this, false);
             QuickPanelService.closeIfOpen();
+            try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
             refreshQuickPanelRows();
             Toast.makeText(this, "Quick panel off. M1 and M2 are back "
                     + "to their normal behavior.", Toast.LENGTH_LONG).show();
@@ -1473,6 +1507,7 @@ public class MainActivity extends Activity {
             return;
         }
         QuickPanel.setEnabled(this, true);
+        try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
         refreshQuickPanelRows();
         Toast.makeText(this, "Quick panel ready: M1 or M2 opens and closes it, "
                 + "including inside games.", Toast.LENGTH_LONG).show();
@@ -1732,6 +1767,7 @@ public class MainActivity extends Activity {
                     settingsSheet.setVisibility(View.INVISIBLE);
                     themeSheet.setVisibility(View.INVISIBLE);
                     aboutSheet.setVisibility(View.INVISIBLE);
+                    updateSheet.setVisibility(View.INVISIBLE);
                     settingsScrim.setVisibility(View.GONE);
                     gearBtn.setRotation(0f);
                     if (sheetRing != null) sheetRing.reset();
@@ -1749,8 +1785,41 @@ public class MainActivity extends Activity {
         segLp.topMargin = dp(10);
         content.addView(seguridad, segLp);
 
+        Icons.IconView updateIcon = new Icons.IconView(this, Icons.DOWNLOAD,
+                Theme.accent());
+        updateIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+        LinearLayout updateRow = settingsRow("Check for updates",
+                updateRowSubtitleText(), updateIcon,
+                () -> togglePanel(updateSheet, gearBtn));
+        updateRowSubtitle = (TextView) ((LinearLayout) updateRow.getChildAt(0))
+                .getChildAt(1);
+        content.addView(updateRow);
+
+        autoCheckToggleValue = togglePill(Updater.autoCheck(this));
+        content.addView(settingsRow("Auto check for updates",
+                "Once a day, from GitHub releases", autoCheckToggleValue, () -> {
+                    boolean on = !Updater.autoCheck(this);
+                    Updater.setAutoCheck(this, on);
+                    refreshUpdateRows();
+                    Toast.makeText(this, on
+                            ? "ColdTune will check for updates once a day."
+                            : "Automatic update checks off.",
+                            Toast.LENGTH_SHORT).show();
+                }));
+
+        channelValue = text(Updater.channelName(this), 13, Theme.accent(), true);
+        content.addView(settingsRow("Update channel",
+                "Stable, or Beta for pre-releases", channelValue, () -> {
+                    boolean beta = !Updater.betaChannel(this);
+                    Updater.setBetaChannel(this, beta);
+                    pendingRelease = null;
+                    refreshUpdateRows();
+                    Toast.makeText(this, "Update channel: "
+                            + Updater.channelName(this), Toast.LENGTH_SHORT).show();
+                }));
+
         content.addView(settingsRow("About ColdTune",
-                "Version 1.1.1-beta-op3-fix · Created by Kenny-PR", chevronIcon(),
+                "Version 1.0.1 · Created by Kenny-PR", chevronIcon(),
                 () -> togglePanel(aboutSheet, gearBtn)));
 
         settingsCloseBtn = new Button(this);
@@ -1767,6 +1836,257 @@ public class MainActivity extends Activity {
         settingsSheet.addView(settingsCloseBtn, closeLp);
     }
 
+
+    // ---------- built-in updater ----------
+
+    private String updateRowSubtitleText() {
+        String status = Updater.lastStatus(this);
+        String base = "Installed " + Updater.installedVersionName(this)
+                + " · " + Updater.channelName(this) + " channel";
+        return status.isEmpty() ? base : base + " · " + status;
+    }
+
+    private void refreshUpdateRows() {
+        if (updateRowSubtitle != null) {
+            updateRowSubtitle.setText(updateRowSubtitleText());
+        }
+        if (autoCheckToggleValue != null) {
+            TextView t = togglePill(Updater.autoCheck(this));
+            autoCheckToggleValue.setText(t.getText());
+            autoCheckToggleValue.setTextColor(t.getCurrentTextColor());
+            autoCheckToggleValue.setBackground(t.getBackground());
+        }
+        if (channelValue != null) {
+            channelValue.setText(Updater.channelName(this));
+        }
+    }
+
+    /** Daily silent check; only speaks up when an update exists. */
+    private void maybeAutoCheckUpdates() {
+        if (!Updater.autoCheckDue(this) || updateBusy) return;
+        Updater.check(this, false, (release, latestTag, error) ->
+                handler.post(() -> {
+                    refreshUpdateRows();
+                    if (release != null) {
+                        pendingRelease = release;
+                        String seen = getSharedPreferences(Updater.PREFS,
+                                MODE_PRIVATE).getString("notifiedTag", "");
+                        if (!release.tag.equals(seen)) {
+                            getSharedPreferences(Updater.PREFS, MODE_PRIVATE)
+                                    .edit().putString("notifiedTag", release.tag)
+                                    .apply();
+                            Toast.makeText(this, "ColdTune update available: "
+                                            + release.tag
+                                            + " — Settings, Check for updates.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }
+                }));
+    }
+
+    private void buildUpdateSheet() {
+        updateSheet = new LinearLayout(this);
+        updateSheet.setOrientation(LinearLayout.VERTICAL);
+        updateSheet.setPadding(dp(22), dp(16), dp(22), dp(16));
+        updateSheet.setBackground(panelGlass(26));
+        updateSheet.setElevation(dpf(18));
+
+        LinearLayout title = new LinearLayout(this);
+        title.setOrientation(LinearLayout.HORIZONTAL);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.addView(new Icons.IconView(this, Icons.DOWNLOAD, Theme.accent()),
+                new LinearLayout.LayoutParams(dp(24), dp(24)));
+        title.addView(text("  Updates", 17, Theme.text(), true));
+        updateSheet.addView(title);
+
+        updateStatusText = multiText("", 14, Theme.text(), false, 3);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = dp(10);
+        updateSheet.addView(updateStatusText, statusLp);
+
+        ScrollView notesScroll = new ScrollView(this);
+        notesScroll.setVerticalScrollBarEnabled(false);
+        notesScroll.setHorizontalScrollBarEnabled(false);
+        notesScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        updateNotesText = multiText("", 12.5f, Theme.muted(), false, 60);
+        updateNotesText.setSingleLine(false);
+        notesScroll.addView(updateNotesText, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(190));
+        notesLp.topMargin = dp(8);
+        updateSheet.addView(notesScroll, notesLp);
+
+        updateProgress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        updateProgress.setMax(100);
+        updateProgress.setProgress(0);
+        updateProgress.setVisibility(View.GONE);
+        try {
+            updateProgress.getProgressDrawable().setTint(Theme.accent());
+        } catch (Exception ignored) { }
+        LinearLayout.LayoutParams progLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(10));
+        progLp.topMargin = dp(10);
+        updateSheet.addView(updateProgress, progLp);
+
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        TextView privacy = text("Checks GitHub releases only. No tracking.",
+                12, Theme.muted(), false);
+        footer.addView(privacy, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        updateActionBtn = new Button(this);
+        updateActionBtn.setText("Check now");
+        stylePillButton(updateActionBtn, 13);
+        updateActionBtn.setTextColor(Theme.onAccent());
+        GradientDrawable actionBg = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{Theme.accent(), Theme.accent2()});
+        actionBg.setCornerRadius(dpf(21));
+        updateActionBtn.setBackground(actionBg);
+        makeFocusable(updateActionBtn, 21f);
+        updateActionBtn.setOnClickListener(v -> onUpdateAction());
+        footer.addView(updateActionBtn,
+                new LinearLayout.LayoutParams(dp(210), dp(42)));
+
+        updateCloseBtn = new Button(this);
+        updateCloseBtn.setText("Close");
+        stylePillButton(updateCloseBtn, 13);
+        updateCloseBtn.setTextColor(Theme.accent());
+        updateCloseBtn.setBackground(new ColorDrawable(Color.TRANSPARENT));
+        makeFocusable(updateCloseBtn, 21f);
+        updateCloseBtn.setOnClickListener(v -> closePanel());
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+                dp(110), dp(42));
+        closeLp.leftMargin = dp(10);
+        footer.addView(updateCloseBtn, closeLp);
+
+        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        footerLp.topMargin = dp(12);
+        updateSheet.addView(footer, footerLp);
+        refreshUpdateSheet();
+    }
+
+    private void refreshUpdateSheet() {
+        if (updateStatusText == null) return;
+        String installed = Updater.installedVersionName(this);
+        if (pendingRelease != null) {
+            updateStatusText.setText("Update available: " + pendingRelease.tag
+                    + (pendingRelease.prerelease ? " (pre-release)" : "")
+                    + "\nInstalled: " + installed + " · Channel: "
+                    + Updater.channelName(this)
+                    + (pendingRelease.apkSize > 0
+                            ? " · " + String.format(Locale.US, "%.1f MB",
+                                    pendingRelease.apkSize / 1048576.0)
+                            : ""));
+            String notes = pendingRelease.notes == null
+                    ? "" : pendingRelease.notes.trim();
+            updateNotesText.setText(notes.isEmpty()
+                    ? "No release notes." : notes);
+            updateActionBtn.setText("Download and install");
+        } else {
+            String status = Updater.lastStatus(this);
+            updateStatusText.setText("Installed: " + installed
+                    + " · Channel: " + Updater.channelName(this)
+                    + (status.isEmpty() ? "" : "\n" + status));
+            updateNotesText.setText("ColdTune checks the Kenny-PR/ColdTune "
+                    + "releases on GitHub. Stable sees full releases; Beta "
+                    + "also sees pre-releases. Downloads are verified "
+                    + "(SHA-256 when published, package and signing "
+                    + "certificate always) and Android asks you to confirm "
+                    + "the install. Nothing installs silently.");
+            updateActionBtn.setText("Check now");
+        }
+        updateActionBtn.setEnabled(!updateBusy);
+        updateActionBtn.setAlpha(updateBusy ? 0.55f : 1f);
+    }
+
+    private void onUpdateAction() {
+        if (updateBusy) return;
+        if (pendingRelease == null) {
+            updateBusy = true;
+            updateStatusText.setText("Checking GitHub releases...");
+            refreshUpdateSheetBusy("Checking...");
+            Updater.check(this, true, (release, latestTag, error) ->
+                    handler.post(() -> {
+                        updateBusy = false;
+                        pendingRelease = release;
+                        refreshUpdateRows();
+                        refreshUpdateSheet();
+                        if (error != null) {
+                            updateStatusText.setText(error);
+                        } else if (release == null) {
+                            updateStatusText.setText("You are up to date.\n"
+                                    + "Installed: "
+                                    + Updater.installedVersionName(this)
+                                    + " · Latest " + Updater.channelName(this)
+                                    + ": " + latestTag);
+                        }
+                    }));
+            return;
+        }
+        // Download + verify + system-confirmed install.
+        if (!Updater.canInstall(this)) {
+            Toast.makeText(this, "Allow ColdTune to install updates, "
+                    + "then tap Download again.", Toast.LENGTH_LONG).show();
+            try {
+                startActivity(Updater.unknownSourcesIntent(this));
+            } catch (Exception e) {
+                Toast.makeText(this, "Could not open install permission "
+                        + "settings.", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        updateBusy = true;
+        updateProgress.setVisibility(View.VISIBLE);
+        updateProgress.setProgress(0);
+        refreshUpdateSheetBusy("Downloading... 0%");
+        final Updater.Release rel = pendingRelease;
+        Updater.download(this, rel, new Updater.DownloadCallback() {
+            @Override public void onProgress(int percent, long done, long total) {
+                handler.post(() -> {
+                    updateProgress.setProgress(percent);
+                    updateActionBtn.setText("Downloading... " + percent + "%");
+                });
+            }
+
+            @Override public void onDone(File apk, String error) {
+                handler.post(() -> {
+                    updateBusy = false;
+                    updateProgress.setVisibility(View.GONE);
+                    if (error != null || apk == null) {
+                        refreshUpdateSheet();
+                        updateStatusText.setText(error != null ? error
+                                : "Download failed.");
+                        return;
+                    }
+                    updateStatusText.setText("Verified. Android will ask "
+                            + "you to confirm the install of " + rel.tag + ".");
+                    refreshUpdateSheet();
+                    try {
+                        Updater.install(MainActivity.this, apk);
+                    } catch (Exception e) {
+                        updateStatusText.setText("Install could not start: "
+                                + Updater.friendlyError(e));
+                    }
+                });
+            }
+        });
+    }
+
+    private void refreshUpdateSheetBusy(String label) {
+        updateActionBtn.setEnabled(false);
+        updateActionBtn.setAlpha(0.55f);
+        updateActionBtn.setText(label);
+    }
 
     // ---------- theme picker ----------
 
@@ -1905,7 +2225,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.1.1-beta-op3-fix · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.1 · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -3036,6 +3356,7 @@ public class MainActivity extends Activity {
         if (settingsSheet != null) settingsSheet.setVisibility(View.INVISIBLE);
         if (themeSheet != null) themeSheet.setVisibility(View.INVISIBLE);
         if (aboutSheet != null) aboutSheet.setVisibility(View.INVISIBLE);
+            if (updateSheet != null) updateSheet.setVisibility(View.INVISIBLE);
         if (settingsScrim != null) settingsScrim.setVisibility(View.GONE);
         sheetOpen = false;
         sheetAnimating = false;
@@ -3216,7 +3537,10 @@ public class MainActivity extends Activity {
     private void finishSetup() {
         getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                 .putBoolean("setupDone", true).apply();
-        if (QuickPanel.ready(this)) QuickPanel.setEnabled(this, true);
+        if (QuickPanel.ready(this)) {
+            QuickPanel.setEnabled(this, true);
+            try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
+        }
         handler.removeCallbacks(setupPoll);
         setupVisible = false;
         refreshQuickPanelRows();

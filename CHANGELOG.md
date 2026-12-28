@@ -4,23 +4,39 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
-## Changelog — v1.1.1-beta-op3-fix
+## Changelog — v1.0.1
 
-- OP3 beta fix from first tester report: dynamic cpufreq policy discovery
-  (policy0+policy6), current OP3 limits captured as the Stock restore
-  baseline instead of UNKNOWN/no-originals lockout, modes and Auto only
-  lower from that baseline, and report/live bars list actual policies.
+versionCode: 54
 
-## Changelog — v1.1.1-beta-op3-fix (experimental, not released)
-
-- Odin 3 Portal (CQ8725S) beta: chip detection by `ro.soc.model`, 2-cluster
-  Cold/Balanced/Performance caps from ClusterTune's bundled CQ8725S profiles
-  (MIT, credited), GPU/Auto steps snapped to the device's own live frequency
-  tables, never above stock, verified by readback, Stock restores captured
-  originals. Unconfirmed on real OP3 hardware.
-- Unknown chips: tuning modes disabled with a clear message; panel, fan, LED
-  and RAM tools still work.
-- Portal 2 (QCS8550) modes and Auto ladder unchanged.
+- RAM survival, stronger: tester log (GameNative, 6.5 GB used) showed
+  LOW MEMORY kills every few seconds despite the foreground service.
+  ColdTune now trims its footprint earlier under pressure (closed
+  panel views dropped at moderate trim, log capped), beats a
+  heartbeat every 5 s, and the watchdog checks every ~10 s with
+  accessibility rebind revival. Honest limit: Android will still
+  protect the game first at extreme pressure; the goal is killed
+  less, back faster, M1/M2 answering. No negative oom_score_adj.
+- Cache Guard earlier and gentler: polls every 2 s and drops clean
+  file cache before the kill line (free < 1.75 GB / 1.00 GB gentle
+  rules, 30 s gentle cooldown; firm/critical rules keep faster
+  response), instead of drops landing after kills already started.
+- AYN intermediate caps handled: coherent limits below hardware
+  stock (e.g. Portal 2 policy3 2.71 GHz AYN cap, OP3 policy0
+  2227200) are captured as the Stock restore baseline instead of
+  UNKNOWN lockout; modes and Auto only lower from that baseline and
+  Stock restores exactly what was found.
+- Built-in updater: Settings, Check for updates against the
+  Kenny-PR/ColdTune GitHub releases. Auto check once a day (on by
+  default), Stable channel by default, Beta for pre-releases.
+  Release notes before download, progress, SHA-256 verified when
+  published, package/version/signing certificate always verified,
+  Android confirms every install. versionCode in release notes
+  wins, so v1.0.1 (54) is offered over v1.0.0 and beta test builds.
+- Odin 3 Portal (CQ8725S) beta support included: chip detection,
+  policy0+policy6, ClusterTune-profile caps (MIT, credited),
+  GPU/Auto snapped to live device tables, never above the captured
+  baseline. Still experimental until OP3 testers confirm.
+- Quick Panel survival foreground service while the panel is enabled.
 
 ## Changelog — v1.0.0 (first public release, 2026-12-28)
 
