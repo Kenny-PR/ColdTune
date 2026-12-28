@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="quick_panel_description">ColdTune quick panel: listens only to the rear M1 and M2 buttons to open or close the mode panel over your game. It does not read the screen or text, does not touch any other button, and only works if you turn on Quick Panel M1/M2 in ColdTune settings.</string>
+</resources>

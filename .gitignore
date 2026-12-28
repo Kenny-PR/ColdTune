@@ -1,0 +1,23 @@
+# Build output
+build/
+*.apk
+*.apks
+*.aab
+*.idsig
+
+# Signing keys — never commit
+*.keystore
+*.jks
+debug.keystore
+
+# Local studies / research notes (not part of the app)
+*-study-*.md
+*-analysis.md
+ayn-ram-script-analysis/
+
+# Editor / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+local.properties

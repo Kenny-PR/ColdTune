@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="108" android:viewportHeight="108"
+    android:tint="#FFFFFF">
+    <!-- Cold Gauge monochrome for status bar / notification / QS tile.
+         Hub (54,60), arc radius 38, bold strokes so it stays readable
+         at 24dp. Cold segment drawn thicker over the arc's left side,
+         needle starts exactly at the hub center pointing into it. -->
+    <path android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF" android:strokeWidth="11"
+        android:strokeLineCap="round"
+        android:pathData="M21.1,79 A38,38 0 1,1 86.9,79"/>
+    <path android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF" android:strokeWidth="15"
+        android:strokeLineCap="round"
+        android:pathData="M21.1,79 A38,38 0 0,1 54,22"/>
+    <path android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF" android:strokeWidth="10"
+        android:strokeLineCap="round"
+        android:pathData="M54,60 L32.8,38.8"/>
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,60 m-8,0 a8,8 0 1,0 16,0 a8,8 0 1,0 -16,0"/>
+</vector>

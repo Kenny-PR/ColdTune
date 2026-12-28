@@ -1,0 +1,275 @@
+package dev.kenjiro.coldtune;
+
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.service.quicksettings.TileService;
+
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Shared mode bookkeeping for app / QS tile / notification / boot.
+ *
+ * Persists two things the engine does not own:
+ *  - "bootReapply": opt-in toggle (default OFF).
+ *  - "lastMode": last VERIFIED applied mode id; Stock clears it, so boot
+ *    reapply never resurrects a mode the user already turned off.
+ * All tuning still goes through TuneEngine; this class only records
+ * verified outcomes and asks the QS tile to refresh.
+ */
+public final class ModeController {
+
+    private static final String PREFS = "coldtune_prefs";
+    private static final String KEY_BOOT = "bootReapply";
+    private static final String KEY_LAST = "lastMode";
+
+    /** Shared with the engine: true while any apply/restore runs
+     *  (app, tile, boot, notification). Detection reads it to avoid
+     *  mutating state mid-apply; UI shows "Applying your mode…". */
+    public static final AtomicBoolean APPLYING = TuneEngine.APPLY_IN_PROGRESS;
+
+    private ModeController() { }
+
+    /** English mode names (engine ids/logic unchanged). */
+    public static final String[] MODE_NAMES_EN = {"Cold", "Balanced", "Performance", "Stock", "Auto"};
+
+    public static String modeName(int mode) {
+        return mode >= 0 && mode < MODE_NAMES_EN.length ? MODE_NAMES_EN[mode] : "Unknown";
+    }
+
+    private static final String[][] EN_REPLACEMENTS = {
+            {"ColdTune MVP 4 modos + diagnóstico", "ColdTune report"},
+            {"# ColdTune estado (originales capturados en Stock)", "# ColdTune state (originals captured on Stock)"},
+            {"Máximo frío y batería. Juegos ligeros y retro.", "Maximum cold and battery. Light and retro games."},
+            {"Recomendado para la mayoría de juegos.", "Recommended for most games."},
+            {"Más potencia, sigue por debajo de Stock.", "More power, still below Stock."},
+            {"Valores originales de AYN, sin límites de ColdTune.", "Original AYN values, no ColdTune limits."},
+            {"Parece que ya hay un perfil activo (", "It looks like a profile is already active ("},
+            {") sin registro en esta instalación. ", ") with no record in this install. "},
+            {"Reinicia la consola para volver a Stock y abre ColdTune de nuevo.",
+             "Restart the console to return to Stock, then open ColdTune again."},
+            {"La consola se reinició o AYN restableció los límites: estás en Stock.",
+             "The console restarted or AYN reset the limits: you are on Stock."},
+            {"Los límites actuales no coinciden con ningún modo ni con Stock. Solo puedes restaurar Stock. ",
+             "Current limits do not match any mode or Stock. You can only restore Stock. "},
+            {"Los límites actuales no coinciden con Stock ni con ningún modo, y no hay originales registrados. ",
+             "Current limits do not match Stock or any mode, and there are no recorded originals. "},
+            {" (leído vía PServer)", " (read via PServer)"},
+            {"Techos leídos: ", "Caps read: "},
+            {" (mínimos ", " (minimums "},
+            {"Este equipo no reporta QCS8550 (reporta: ", "This device does not report QCS8550 (it reports: "},
+            {"). ColdTune está hecho para la AYN Portal 2.", "). ColdTune is made for the AYN Portal 2."},
+            {"PServer no está disponible o no responde. Sin PServer no puedo cambiar límites sin root.",
+             "PServer is unavailable or not responding. Without PServer, limits cannot be changed without root."},
+            {"Batería muy baja (", "Battery too low ("},
+            {"%). Carga hasta al menos 15% y vuelve a intentar.", "%). Charge to at least 15% and try again."},
+            {"El cluster ", "The "},
+            {" no tiene los núcleos esperados (", " cluster does not have the expected cores ("},
+            {"); reporta: ", "); it reports: "},
+            {"El piso de ", "The floor for "},
+            {"El techo de GPU de ", "The GPU cap for "},
+            {"El techo de ", "The cap for "},
+            {" no está en sus frecuencias disponibles. No aplico nada.",
+             " is not in its available frequencies. Nothing was applied."},
+            {" no está en los escalones de la GPU. No aplico nada.",
+             " is not in the GPU steps. Nothing was applied."},
+            {"Valores actuales raros en ", "Unexpected current values in "},
+            {" (mínimo ", " (minimum "},
+            {", máximo ", ", maximum "},
+            {"). No aplico nada.", "). Nothing was applied."},
+            {"La GPU no reporta escalones válidos (máximo actual: ",
+             "The GPU does not report valid steps (current maximum: "},
+            {"No pude capturar los valores originales seguros de ", "Could not capture safe original values for "},
+            {"No pude leer los permisos originales de ", "Could not read original permissions for "},
+            {". No aplico nada.", ". Nothing was applied."},
+            {"No pude capturar el máximo original de la GPU.", "Could not capture the original GPU maximum."},
+            {"Hay un modo activo pero faltan los originales registrados. ",
+             "A mode is active but the recorded originals are missing. "},
+            {"No hay originales registrados para restaurar. ", "There are no recorded originals to restore. "},
+            {"No hay carpeta de archivos disponible para los scripts.", "No files folder is available for the scripts."},
+            {"No pude escribir los scripts de ColdTune.", "Could not write the ColdTune scripts."},
+            {"No pude escribir el script de restauración.", "Could not write the restore script."},
+            {" activo y verificado. Se queda así hasta que restaures Stock o reinicies la consola.",
+             " active and verified. It stays this way until you restore Stock or restart the console."},
+            {"No se pudo aplicar ", "Could not apply "},
+            {" como se esperaba (", " as expected ("},
+            {"). Restauré Stock y quedó verificado. Copia el reporte y pásamelo para revisarlo.",
+             "). Stock was restored and verified. Copy the report and send it for review."},
+            {" y la restauración no se verificó completa (", " and the restore was not fully verified ("},
+            {"). Toca Restaurar Stock otra vez y copia el reporte.",
+             "). Tap Restore Stock again and copy the report."},
+            {"Stock restaurado y verificado: valores y permisos originales de AYN.",
+             "Stock restored and verified: original AYN values and permissions."},
+            {"La restauración no se verificó completa (", "The restore was not fully verified ("},
+            {"sin originales capturados", "no originals captured"},
+            {" (techo esperado ", " (expected cap "},
+            {" min efectivo=", " effective min="},
+            {" (debe ser <= techo ", " (must be <= cap "},
+            {" min sin protección (modo ", " min unprotected (mode "},
+            {" max sin protección (modo ", " max unprotected (mode "},
+            {" (esperado ", " (expected "},
+            {"Aplicar rechazado: perfil sin registro. ", "Apply rejected: unregistered profile. "},
+            {"Aplicar rechazado: estado desconocido. ", "Apply rejected: unknown state. "},
+            {"Aplicar rechazado en preflight: ", "Apply rejected in preflight: "},
+            {"Preflight aplicar ", "Apply preflight "},
+            {"Preflight restaurar Stock:", "Restore Stock preflight:"},
+            {"Restaurar rechazado en preflight: ", "Restore rejected in preflight: "},
+            {"Restaurar rechazado: ", "Restore rejected: "},
+            {"Cambio de modo desde ", "Mode change from "},
+            {"; originales conservados, no se recapturan.", "; originals kept, not recaptured."},
+            {"Scripts escritos en ", "Scripts written to "},
+            {"muestra t=", "sample t="},
+            {"VEREDICTO: ", "VERDICT: "},
+            {" aplicado y verificado.", " applied and verified."},
+            {"Readback NO coincide con ", "Readback does NOT match "},
+            {": ", ": "},
+            {" Intento UNA restauración a Stock.", " Attempting ONE restore to Stock."},
+            {"aplicar falló; restauración verificada, Stock restaurado.",
+             "apply failed; restore verified, Stock restored."},
+            {"aplicar falló y la restauración no se verificó: ",
+             "apply failed and restore was not verified: "},
+            {"restauración verificada (valores y permisos): Stock restaurado.",
+             "restore verified (values and permissions): Stock restored."},
+            {"restauración no verificada: ", "restore not verified: "},
+            {"ERROR escribiendo ", "ERROR writing "},
+            {"ERROR comando PServer inválido (", "ERROR invalid PServer command ("},
+            {"ERROR PServer no disponible al enviar: ", "ERROR PServer unavailable when sending: "},
+            {" (se verifica por readback, sin reintentar)", " (verified by readback, no retry)"},
+            {" (resultado incierto; se verifica por readback, sin reintentar)",
+             " (uncertain result; verified by readback, no retry)"},
+            {" devolvió ", " returned "},
+            {"PServerBinder: no presente (checkService devolvió null)",
+             "PServerBinder: not present (checkService returned null)"},
+            {"PServerBinder: presente, vivo=", "PServerBinder: present, alive="},
+            {"PServerBinder: no legible (", "PServerBinder: unreadable ("},
+            {"PServer vivo=", "PServer alive="},
+            {"lectura privilegiada vía PServer", "privileged read via PServer"},
+            {"lectura directa", "direct read"},
+            {"originales capturados: ", "captured originals: "},
+            {"permisos originales: ", "original permissions: "},
+            {"Fecha: ", "Date: "},
+            {"Fabricante: ", "Manufacturer: "},
+            {"Modelo: ", "Model: "},
+            {"Estado detectado: ", "Detected state: "},
+            {"Modo activo persistido: ", "Persisted active mode: "},
+            {"(ninguno)", "(none)"},
+            {"Originales registrados: ", "Recorded originals: "},
+            {"Permisos originales: ", "Original permissions: "},
+            {"Lectura de límites: ", "Limit read: "},
+            {"privilegiada vía PServer", "privileged via PServer"},
+            {"-- Límites actuales --", "-- Current limits --"},
+            {" modos=", " modes="},
+            {" modo=", " mode="},
+            {" pasos=", " steps="},
+            {"-- Batería --", "-- Battery --"},
+            {"nivel=", "level="},
+            {" temperatura=", " temperature="},
+            {" °C voltaje=", " °C voltage="},
+            {"fan_mode (solo lectura): ", "fan_mode (read-only): "},
+            {"(no presente)", "(not present)"},
+            {"-- Registro de acciones (app) --", "-- Action log (app) --"},
+            {"Todavía no se ha aplicado ningún modo en esta instalación.",
+             "No mode has been applied yet in this install."},
+            {"-- result.log de los scripts (últimas líneas) --", "-- Script result.log (last lines) --"},
+            {"(todavía no existe)", "(does not exist yet)"},
+            {"Protocolo PServer estudiado de ClusterTune (MIT).",
+             "PServer protocol studied from ClusterTune (MIT)."},
+            {"(sin chmod)", "(no chmod)"},
+            {"(vacío)", "(empty)"},
+            {"no existe", "does not exist"},
+            {"no legible", "unreadable"},
+            {"Eficiencia", "Efficiency"},
+            {"Rendimiento", "Performance"},
+            {"Frío", "Cold"},
+            {"Equilibrado", "Balanced"},
+            {"batería=", "battery="},
+            {" para Efficiency", " for Efficiency"},
+            {" para Performance", " for Performance"},
+            {" para Prime", " for Prime"},
+    };
+
+    /**
+     * Translate engine-produced user text (errors, detection detail,
+     * report, saved logs) to English without touching TuneEngine:
+     * its logic and file stay byte-identical.
+     */
+    public static String english(String text) {
+        if (text == null) return "";
+        String out = text;
+        for (String[] pair : EN_REPLACEMENTS) out = out.replace(pair[0], pair[1]);
+        out = out.replace("Mode change from Cold a Balanced", "Mode change from Cold to Balanced")
+                .replace("Mode change from Cold a Performance", "Mode change from Cold to Performance")
+                .replace("Mode change from Balanced a Cold", "Mode change from Balanced to Cold")
+                .replace("Mode change from Balanced a Performance", "Mode change from Balanced to Performance")
+                .replace("Mode change from Performance a Cold", "Mode change from Performance to Cold")
+                .replace("Mode change from Performance a Balanced", "Mode change from Performance to Balanced");
+        return out;
+    }
+
+
+    private static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    public static boolean isBootReapply(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_BOOT, false);
+    }
+
+    public static void setBootReapply(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_BOOT, on).apply();
+    }
+
+    /** Last verified non-Stock mode index, or -1 (none / Stock). */
+    public static int lastMode(Context ctx) {
+        String id = prefs(ctx).getString(KEY_LAST, "");
+        int idx = TuneEngine.modeIndex(id == null ? "" : id);
+        return idx >= 0 && idx < 3 ? idx : -1;
+    }
+
+    /** Record a verified outcome. Stock clears the boot-reapply target. */
+    public static void recordVerifiedMode(Context ctx, int mode) {
+        prefs(ctx).edit()
+                .putString(KEY_LAST, mode >= 0 && mode < 3
+                        ? TuneEngine.MODE_IDS[mode] : "")
+                .apply();
+    }
+
+    /** Real current mode by readback: 0..3, or -1 unknown/unregistered. */
+    public static int currentRealMode(Context ctx) {
+        TuneEngine.State s = TuneEngine.loadState(ctx);
+        TuneEngine.Detection d = TuneEngine.detect(ctx, s);
+        switch (d.kind) {
+            case MODE: return d.mode;
+            case STOCK: return TuneEngine.MODE_STOCK;
+            default: return -1;
+        }
+    }
+
+    /**
+     * Apply (or restore Stock) through the engine and, only on verified
+     * success, persist lastMode and refresh the tile. Call off main thread.
+     * Caller owns the foreground-service/notification lifecycle.
+     */
+    public static TuneEngine.Result applyVerified(Context ctx, int mode,
+                                                  TuneEngine.LogSink sink) {
+        // Any manual mode or Stock stops Auto cleanly first.
+        if (AutoFps.isEnabled(ctx) || AutoFps.running) {
+            AutoFps.setEnabled(ctx, false);
+            AutoFps.stop();
+            sink.log("Auto FPS stopped by manual mode selection.");
+        }
+        TuneEngine.Result r = mode == TuneEngine.MODE_STOCK
+                ? TuneEngine.restoreStock(ctx, sink)
+                : TuneEngine.applyMode(ctx, mode, sink);
+        if (r.success) recordVerifiedMode(ctx, mode);
+        requestTileUpdate(ctx);
+        return r;
+    }
+
+    public static void requestTileUpdate(Context ctx) {
+        try {
+            TileService.requestListeningState(ctx,
+                    new ComponentName(ctx, ColdTuneTileService.class));
+        } catch (Exception ignored) { }
+    }
+}

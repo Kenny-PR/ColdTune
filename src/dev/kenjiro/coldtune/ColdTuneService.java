@@ -1,0 +1,656 @@
+package dev.kenjiro.coldtune;
+
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.Process;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+/**
+ * Foreground service shown while a non-Stock ColdTune mode is active
+ * and/or Cache Guard is on: persistent notification with the active
+ * mode (Restore Stock action) and/or the Cache Guard watcher, which
+ * drops clean file cache via PServer before games run out of memory.
+ * One combined notification, never spam.
+ *
+ * 0.3.0: also executes tile/boot applies (ACTION_APPLY) so the engine's
+ * 5 s readback verification runs in a foreground service instead of a
+ * short-lived tile/receiver process. Boot applies wait for PServer to
+ * come up; every outcome is verified, logged, recorded via
+ * ModeController, and reflected on the QS tile. Failures post a plain
+ * English error notification and fail safe to Stock.
+ */
+public class ColdTuneService extends Service {
+
+    public static final String ACTION_SHOW = "dev.kenjiro.coldtune.SHOW";
+    public static final String ACTION_RESTORE = "dev.kenjiro.coldtune.RESTORE";
+    public static final String ACTION_APPLY = "dev.kenjiro.coldtune.APPLY";
+    public static final String ACTION_GUARD = "dev.kenjiro.coldtune.GUARD";
+    public static final String ACTION_GUARD_OFF = "dev.kenjiro.coldtune.GUARD_OFF";
+    public static final String ACTION_AUTO = "dev.kenjiro.coldtune.AUTO";
+    public static final String EXTRA_MODE = "mode";
+    public static final String EXTRA_WAIT_PSERVER = "waitPServer";
+    private static final String CHANNEL_ID = "coldtune_activo";
+    private static final int NOTIF_ID = 1001;
+    private static final int RESULT_NOTIF_ID = 1002;
+
+    private final StringBuilder actionLog = new StringBuilder();
+    private boolean restoring;
+    /** Mode the notification currently represents (3 = Stock/none). */
+    private int foregroundMode = TuneEngine.MODE_STOCK;
+    private volatile boolean watcherRunning;
+    private Thread watcherThread;
+
+    public static void start(Context ctx, int mode) {
+        Intent i = new Intent(ctx, ColdTuneService.class);
+        i.setAction(ACTION_SHOW);
+        i.putExtra(EXTRA_MODE, mode);
+        ctx.startForegroundService(i);
+    }
+
+    public static void stop(Context ctx) {
+        ctx.stopService(new Intent(ctx, ColdTuneService.class));
+    }
+
+    /**
+     * Reconcile the foreground service with reality after a mode or
+     * Cache Guard change: keeps the watcher + notification alive while
+     * a mode is active or the guard is on, stops cleanly otherwise.
+     * Callers that used to stop() on Stock use this so restoring Stock
+     * never kills an enabled Cache Guard.
+     */
+    public static void refresh(Context ctx) {
+        Intent i = new Intent(ctx, ColdTuneService.class);
+        i.setAction(ACTION_GUARD);
+        ctx.startForegroundService(i);
+    }
+
+    /** Start Auto FPS controller in the foreground service. */
+    public static void startAuto(Context ctx) {
+        AutoFps.setEnabled(ctx, true);
+        Intent i = new Intent(ctx, ColdTuneService.class);
+        i.setAction(ACTION_AUTO);
+        ctx.startForegroundService(i);
+    }
+
+    /** Apply a mode (0..3, Stock = restore) from tile/boot, verified. */
+    public static void applyMode(Context ctx, int mode, boolean waitPServer) {
+        Intent i = new Intent(ctx, ColdTuneService.class);
+        i.setAction(ACTION_APPLY);
+        i.putExtra(EXTRA_MODE, mode);
+        i.putExtra(EXTRA_WAIT_PSERVER, waitPServer);
+        ctx.startForegroundService(i);
+    }
+
+    @Override public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override public void onCreate() {
+        super.onCreate();
+        // Survival evidence: if the previous process died while Cache
+        // Guard was on, the heartbeat gap + system exit reason land in
+        // Copy report instead of silence (DroidDeck kill, 2026-12-28).
+        if (CacheGuard.isEnabled(this)) {
+            long beat = CacheGuard.heartbeatMs(this);
+            long gapS = beat > 0
+                    ? (System.currentTimeMillis() - beat) / 1000 : -1;
+            CacheGuard.sessionDrops = Math.max(CacheGuard.sessionDrops,
+                    CacheGuard.persistedDrops(this));
+            logSink().log("ColdTune service started (pid " + Process.myPid()
+                    + ", oom_score_adj " + ownOomAdj() + "). Cache Guard on; "
+                    + (gapS >= 0
+                            ? "last heartbeat " + gapS + " s ago."
+                            : "no previous heartbeat."));
+            logLastExitReason();
+            CacheGuard.beat(this);
+            RestartReceiver.arm(this);
+        }
+    }
+
+    private String ownOomAdj() {
+        try {
+            java.io.FileInputStream in =
+                    new java.io.FileInputStream("/proc/self/oom_score_adj");
+            byte[] b = new byte[16];
+            int n = in.read(b);
+            in.close();
+            return n > 0 ? new String(b, 0, n).trim() : "?";
+        } catch (Exception e) {
+            return "?";
+        }
+    }
+
+    private void logLastExitReason() {
+        try {
+            ActivityManager am = (ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            if (am == null) return;
+            java.util.List<ApplicationExitInfo> exits =
+                    am.getHistoricalProcessExitReasons(getPackageName(), 0, 1);
+            if (exits == null || exits.isEmpty()) return;
+            ApplicationExitInfo e = exits.get(0);
+            long ageS = (System.currentTimeMillis() - e.getTimestamp()) / 1000;
+            if (ageS > 6 * 3600) return;
+            String reason;
+            switch (e.getReason()) {
+                case ApplicationExitInfo.REASON_LOW_MEMORY:
+                    reason = "LOW MEMORY (killed under memory pressure)"; break;
+                case ApplicationExitInfo.REASON_SIGNALED:
+                    reason = "SIGNALED (signal " + e.getStatus() + ")"; break;
+                case ApplicationExitInfo.REASON_CRASH:
+                    reason = "CRASH"; break;
+                case ApplicationExitInfo.REASON_ANR:
+                    reason = "ANR"; break;
+                case ApplicationExitInfo.REASON_USER_REQUESTED:
+                    reason = "user requested"; break;
+                case ApplicationExitInfo.REASON_OTHER:
+                    reason = "other"; break;
+                default:
+                    reason = "code " + e.getReason(); break;
+            }
+            logSink().log("Previous ColdTune process exit " + ageS
+                    + " s ago: " + reason
+                    + (e.getDescription() != null
+                            ? " — " + e.getDescription() : "") + ".");
+        } catch (Exception ignored) { }
+    }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        // Swiping the app away must not silently kill Cache Guard:
+        // log it and let the watchdog revive the service.
+        if (CacheGuard.isEnabled(this)) {
+            logSink().log("App task removed while Cache Guard on; "
+                    + "watchdog will revive the service.");
+            CacheGuard.beat(this);
+            RestartReceiver.arm(this);
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        ensureChannel();
+        if (CacheGuard.isEnabled(this)) startWatcher();
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_GUARD_OFF.equals(action)) {
+            CacheGuard.setEnabled(this, false);
+            startForegroundWith(persistedMode(), null);
+            refreshForeground();
+            return START_STICKY;
+        }
+        if (ACTION_AUTO.equals(action)) {
+            startForegroundWith(TuneEngine.MODE_AUTO, null);
+            refreshForeground();
+            return START_STICKY;
+        }
+        if (ACTION_GUARD.equals(action)) {
+            // Must call startForeground promptly; refreshForeground
+            // stops the service again if nothing needs it.
+            startForegroundWith(persistedMode(), null);
+            refreshForeground();
+            return START_STICKY;
+        }
+        if (ACTION_RESTORE.equals(action)) {
+            // Must call startForeground promptly after startForegroundService.
+            startForegroundWith(currentModeFromState(), null);
+            doRestore();
+            return START_STICKY;
+        }
+        if (ACTION_APPLY.equals(action)) {
+            int mode = intent.getIntExtra(EXTRA_MODE, -1);
+            boolean wait = intent.getBooleanExtra(EXTRA_WAIT_PSERVER, false);
+            if (mode < 0 || mode > 3) mode = TuneEngine.MODE_STOCK;
+            // Must call startForeground promptly; title does not claim the
+            // mode is active until verification succeeds.
+            int capsMode = mode < 3 ? mode : currentModeFromState();
+            startForegroundWith(capsMode,
+                    (mode == TuneEngine.MODE_STOCK
+                            ? "Restoring Stock… verifying values and permissions."
+                            : "Applying " + ModeController.modeName(mode)
+                                    + "… verifying the limits land exactly."),
+                    mode == TuneEngine.MODE_STOCK
+                            ? "ColdTune · Restoring Stock"
+                            : "ColdTune · Applying " + ModeController.modeName(mode));
+            doApply(mode, wait);
+            return START_STICKY;
+        }
+        int mode = intent != null ? intent.getIntExtra(EXTRA_MODE, -1) : -1;
+        if (mode < 0 || (mode > 2 && mode != TuneEngine.MODE_AUTO)) mode = persistedMode();
+        foregroundMode = mode;
+        startForegroundWith(mode, null);
+        refreshForeground();
+        return START_STICKY;
+    }
+
+    private int currentModeFromState() {
+        TuneEngine.State s = TuneEngine.loadState(this);
+        int idx = TuneEngine.modeIndex(s.activeModeId);
+        return idx >= 0 && idx < 3 ? idx : TuneEngine.MODE_EQUILIBRADO;
+    }
+
+    /** Persisted active mode 0..2, or Stock when none is recorded.
+     *  Unlike currentModeFromState this never invents Balanced, so a
+     *  Cache-Guard-only notification cannot claim a mode is active. */
+    private int persistedMode() {
+        String id = TuneEngine.loadState(this).activeModeId;
+        if (TuneEngine.AUTO_ID.equals(id) || AutoFps.isEnabled(this)) {
+            return TuneEngine.MODE_AUTO;
+        }
+        int idx = TuneEngine.modeIndex(id);
+        return idx >= 0 && idx < 3 ? idx : TuneEngine.MODE_STOCK;
+    }
+
+    private void ensureChannel() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) { // create/update so the English name replaces the old one
+            NotificationChannel ch = new NotificationChannel(CHANNEL_ID,
+                    "ColdTune active", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Shows the active limit mode and Cache Guard, "
+                    + "and lets you restore Stock.");
+            nm.createNotificationChannel(ch);
+        }
+    }
+
+    private Notification buildNotification(int mode, String overrideText) {
+        return buildNotification(mode, overrideText, null);
+    }
+
+    /**
+     * One combined notification: mode active (caps + Restore Stock),
+     * Cache Guard only (watcher status + Turn off), or both (caps line
+     * plus guard status). A null title is derived from that state; the
+     * apply/restore flows pass explicit transient titles.
+     */
+    private Notification buildNotification(int mode, String overrideText, String title) {
+        boolean guard = CacheGuard.isEnabled(this);
+        boolean auto = mode == TuneEngine.MODE_AUTO;
+        boolean modeActive = (mode >= 0 && mode < 3) || auto;
+        if (title == null) {
+            title = auto
+                    ? "ColdTune · Auto " + AutoFps.target(this) + " FPS"
+                    : modeActive
+                    ? "ColdTune · " + ModeController.modeName(mode) + " active"
+                    : "ColdTune · Cache Guard";
+        }
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(this, 1, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        String body;
+        if (overrideText != null) {
+            body = overrideText;
+        } else if (auto) {
+            body = AutoFps.statusLine(this) + ". "
+                    + (AutoFps.lastFps > 0
+                            ? String.format(Locale.US, "Now %.0f FPS, %.0f%% late. ",
+                                    AutoFps.lastFps, AutoFps.lastLatePct)
+                            : "Measuring frame rate. ")
+                    + "Restore Stock stops Auto.";
+            if (guard) body += " " + CacheGuard.statusShort() + ".";
+        } else if (modeActive) {
+            body = String.format(Locale.US,
+                    "Caps %.2f / %.2f / %.2f GHz · GPU %d MHz. "
+                            + "Stays until Stock or restart.",
+                    TuneEngine.MODE_CAPS[mode][0] / 1_000_000.0,
+                    TuneEngine.MODE_CAPS[mode][1] / 1_000_000.0,
+                    TuneEngine.MODE_CAPS[mode][2] / 1_000_000.0,
+                    TuneEngine.MODE_GPU[mode] / 1_000_000);
+            if (guard) body += " " + CacheGuard.statusShort() + ".";
+        } else {
+            body = CacheGuard.sessionDrops > 0
+                    ? "Watching memory while you play. "
+                            + CacheGuard.statusShort()
+                            + ", last freed " + Math.max(0, CacheGuard.lastFreedMb)
+                            + " MB of file cache."
+                    : "Watching memory while you play. Frees clean file "
+                            + "cache before games run out of memory.";
+        }
+        Theme.load(this);
+        Notification.Builder b = new Notification.Builder(this, CHANNEL_ID)
+                .setColor(Theme.accent())
+                .setSmallIcon(getResources().getIdentifier(
+                            "ic_status_gauge", "drawable", getPackageName()))
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(new Notification.BigTextStyle().bigText(body))
+                .setOngoing(true)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setForegroundServiceBehavior(
+                        Notification.FOREGROUND_SERVICE_IMMEDIATE)
+                .setContentIntent(openPi)
+                .addAction(new Notification.Action.Builder(null, "Open", openPi).build());
+        if (modeActive) {
+            Intent restore = new Intent(this, ColdTuneService.class);
+            restore.setAction(ACTION_RESTORE);
+            PendingIntent restorePi = PendingIntent.getService(this, 2, restore,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder(
+                    null, "Restore Stock", restorePi).build());
+        } else if (guard) {
+            Intent off = new Intent(this, ColdTuneService.class);
+            off.setAction(ACTION_GUARD_OFF);
+            PendingIntent offPi = PendingIntent.getService(this, 4, off,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder(
+                    null, "Turn off", offPi).build());
+        }
+        return b.build();
+    }
+
+    private void startForegroundWith(int mode, String overrideText) {
+        startForegroundWith(mode, overrideText, null);
+    }
+
+    private void startForegroundWith(int mode, String overrideText, String title) {
+        Notification n = buildNotification(mode, overrideText, title);
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, n);
+        }
+    }
+
+
+    /**
+     * Keep exactly what is needed alive: watcher thread while Cache
+     * Guard is on, foreground notification while a mode is active or
+     * the guard is on, clean stop otherwise. Safe to call repeatedly.
+     */
+    private void refreshForeground() {
+        boolean guard = CacheGuard.isEnabled(this);
+        boolean auto = AutoFps.isEnabled(this);
+        int mode = persistedMode();
+        foregroundMode = mode;
+        if (guard) { startWatcher(); RestartReceiver.arm(this); }
+        else { stopWatcher(); RestartReceiver.disarm(this); }
+        if (auto) {
+            AutoFps.start(this, logSink(), () ->
+                    new Handler(Looper.getMainLooper()).post(
+                            () -> startForegroundWith(persistedMode(), null)));
+        } else {
+            AutoFps.stop();
+        }
+        if (mode < 3 || mode == TuneEngine.MODE_AUTO || guard) {
+            startForegroundWith(mode, null);
+        } else {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+        }
+    }
+
+    private synchronized void startWatcher() {
+        if (watcherRunning) return;
+        watcherRunning = true;
+        CacheGuard.watching = true;
+        watcherThread = new Thread(this::watchLoop, "coldtune-cache-guard");
+        watcherThread.start();
+        logSink().log("Cache Guard on: watching MemFree/Cached every 3 s "
+                + "(screen on only, 15 s minimum between drops).");
+    }
+
+    private synchronized void stopWatcher() {
+        if (!watcherRunning) return;
+        watcherRunning = false;
+        CacheGuard.watching = false;
+        Thread t = watcherThread;
+        watcherThread = null;
+        if (t != null) t.interrupt();
+        logSink().log("Cache Guard off: watcher stopped ("
+                + CacheGuard.sessionDrops + " drops this session).");
+    }
+
+    @Override public void onDestroy() {
+        AutoFps.stop();
+        boolean guard = CacheGuard.isEnabled(this);
+        watcherRunning = false;
+        CacheGuard.watching = false;
+        Thread wt = watcherThread;
+        watcherThread = null;
+        if (wt != null) wt.interrupt();
+        if (guard) {
+            // Destroyed while guard still on = system pressure or task
+            // removal, not user intent. Leave evidence + watchdog.
+            logSink().log("ColdTune service destroyed while Cache Guard "
+                    + "still on; watchdog armed for revival.");
+            CacheGuard.beat(this);
+            RestartReceiver.arm(this);
+        }
+        super.onDestroy();
+    }
+
+    /**
+     * Poll loop. Baseline = cache level at start / after a drop; only
+     * cache accumulated above it counts as "new", so residual cache a
+     * drop leaves behind (in-use code) is never chased again. Pauses
+     * while the screen is off and re-baselines on wake, so sleep-time
+     * accumulation cannot trigger an instant drop.
+     */
+    private void watchLoop() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        long lastBeatMs = 0;
+        long baselineCachedKb = -1;
+        boolean wasInteractive = true;
+        while (watcherRunning) {
+            try {
+                Thread.sleep(CacheGuard.POLL_MS);
+            } catch (InterruptedException e) {
+                break;
+            }
+            if (!watcherRunning || !CacheGuard.isEnabled(this)) break;
+            long beatNow = System.currentTimeMillis();
+            if (beatNow - lastBeatMs >= 15_000) {
+                lastBeatMs = beatNow;
+                CacheGuard.beat(this);
+            }
+            boolean interactive = pm == null || pm.isInteractive();
+            if (!interactive) {
+                wasInteractive = false;
+                continue;
+            }
+            long[] mem = CacheGuard.memFreeCachedKb();
+            long freeKb = mem[0], cachedKb = mem[1];
+            if (freeKb < 0 || cachedKb < 0) continue;
+            if (baselineCachedKb < 0 || !wasInteractive) {
+                baselineCachedKb = cachedKb;
+                wasInteractive = true;
+                continue;
+            }
+            if (cachedKb < baselineCachedKb) baselineCachedKb = cachedKb;
+            long newCacheKb = cachedKb - baselineCachedKb;
+            long now = System.currentTimeMillis();
+            int rule = CacheGuard.ruleFor(freeKb, newCacheKb, now,
+                    CacheGuard.lastDropAtMs);
+            if (rule == 0) continue;
+            baselineCachedKb = dropCache(rule, freeKb, cachedKb, newCacheKb);
+        }
+        CacheGuard.watching = false;
+    }
+
+    /**
+     * One drop through the proven PServer channel. Never auto-retried;
+     * verified by the before/after readings, which are logged with the
+     * rule that fired. Returns the new cache baseline. The cooldown
+     * timestamp is set even on failure so a dead PServer cannot spam.
+     */
+    private long dropCache(int rule, long freeBeforeKb, long cachedBeforeKb,
+                           long newCacheKb) {
+        TuneEngine.LogSink sink = logSink();
+        sink.log("Cache Guard rule " + rule + ": free "
+                + (freeBeforeKb / 1024) + " MB, cached "
+                + (cachedBeforeKb / 1024) + " MB (new "
+                + (newCacheKb / 1024) + " MB). Dropping clean file cache.");
+        CacheGuard.lastDropAtMs = System.currentTimeMillis();
+        boolean sent = TuneEngine.transactPServer(
+                "echo 1 > /proc/sys/vm/drop_caches", sink);
+        try { Thread.sleep(700); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        long[] after = CacheGuard.memFreeCachedKb();
+        long freeAfterKb = after[0], cachedAfterKb = after[1];
+        long freedMb = cachedAfterKb >= 0
+                ? Math.max(0, (cachedBeforeKb - cachedAfterKb) / 1024) : 0;
+        CacheGuard.sessionDrops++;
+        CacheGuard.lastFreedMb = freedMb;
+        sink.log("Cache Guard drop " + (sent ? "sent" : "NOT sent (PServer)")
+                + ": free " + (freeBeforeKb / 1024) + " -> "
+                + (freeAfterKb >= 0 ? freeAfterKb / 1024 : -1) + " MB, cached "
+                + (cachedBeforeKb / 1024) + " -> "
+                + (cachedAfterKb >= 0 ? cachedAfterKb / 1024 : -1)
+                + " MB (freed ~" + freedMb + " MB, drop #"
+                + CacheGuard.sessionDrops + " this session).");
+        // Refresh the combined notification with the new stats.
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (CacheGuard.isEnabled(this)) {
+                startForegroundWith(persistedMode(), null);
+            }
+        });
+        return cachedAfterKb >= 0 ? cachedAfterKb : cachedBeforeKb;
+    }
+
+    private boolean actionLogLoaded;
+
+    private TuneEngine.LogSink logSink() {
+        return line -> {
+            synchronized (actionLog) {
+                if (!actionLogLoaded) {
+                    // Keep earlier apply/restore lines in the report
+                    // when this service instance starts fresh (guard).
+                    actionLogLoaded = true;
+                    String prev = getSharedPreferences("coldtune", MODE_PRIVATE)
+                            .getString("lastActionLog", "");
+                    if (prev != null && !prev.isEmpty()) {
+                        actionLog.append(prev);
+                        if (!prev.endsWith("\n")) actionLog.append('\n');
+                    }
+                }
+                actionLog.append('[')
+                        .append(new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()))
+                        .append("] ").append(line).append('\n');
+                TuneEngine.saveActionLog(this, actionLog.toString());
+            }
+        };
+    }
+
+    private void postResultNotification(String title, String text) {
+        NotificationManager nm =
+                (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(this, 3, open,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        nm.notify(RESULT_NOTIF_ID, new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(getResources().getIdentifier(
+                            "ic_status_gauge", "drawable", getPackageName()))
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentIntent(openPi)
+                .setAutoCancel(true)
+                .build());
+    }
+
+    /** Tile/boot apply: verified through the engine, never fake success. */
+    private void doApply(final int mode, final boolean waitPServer) {
+        if (!ModeController.APPLYING.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            TuneEngine.LogSink sink = logSink();
+            try {
+                sink.log((waitPServer ? "Reapply on boot" : "Quick tile")
+                        + ": apply " + ModeController.modeName(mode) + " directly.");
+                if (waitPServer) {
+                    long deadline = System.currentTimeMillis() + 45_000;
+                    while (!TuneEngine.pServerAlive()
+                            && System.currentTimeMillis() < deadline) {
+                        try { Thread.sleep(2000); }
+                        catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                    }
+                    sink.log("PServer alive after boot wait="
+                            + TuneEngine.pServerAlive());
+                }
+                TuneEngine.Result r = ModeController.applyVerified(this, mode, sink);
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    ModeController.APPLYING.set(false);
+                    ModeController.requestTileUpdate(this);
+                    if (r.success && mode < 3) {
+                        startForegroundWith(mode, null);
+                    } else if (r.success) {
+                        postResultNotification("ColdTune · Stock restored", ModeController.english(r.message));
+                        refreshForeground();
+                    } else {
+                        postResultNotification("ColdTune · Could not apply "
+                                + ModeController.modeName(mode), ModeController.english(r.message));
+                        int real = ModeController.currentRealMode(this);
+                        if (real >= 0 && real < 3) {
+                            startForegroundWith(real,
+                                    "Could not apply " + ModeController.modeName(mode)
+                                            + ": " + ModeController.english(r.message));
+                        } else {
+                            refreshForeground();
+                        }
+                    }
+                });
+            } catch (Exception e) {
+                ModeController.APPLYING.set(false);
+                sink.log("ERROR applying from tile/boot: "
+                        + e.getClass().getSimpleName() + ": " + e.getMessage());
+                new Handler(Looper.getMainLooper()).post(() -> {
+                    ModeController.requestTileUpdate(this);
+                    postResultNotification("ColdTune · Could not apply "
+                                    + ModeController.modeName(mode),
+                            "Something failed (" + e.getClass().getSimpleName()
+                                    + "). Nothing changed; open ColdTune to check.");
+                    int real = ModeController.currentRealMode(this);
+                    if (real >= 0 && real < 3) {
+                        startForegroundWith(real, null);
+                    } else {
+                        refreshForeground();
+                    }
+                });
+            }
+        }, "coldtune-apply-service").start();
+    }
+
+    private void doRestore() {
+        if (restoring) return;
+        restoring = true;
+        int mode = currentModeFromState();
+        startForegroundWith(mode, "Restoring Stock… verifying values and permissions.");
+        new Thread(() -> {
+            TuneEngine.LogSink sink = logSink();
+            sink.log("Restore requested from the notification.");
+            // applyVerified(Stock) records Stock (clears boot target) and
+            // refreshes the QS tile on verified success.
+            TuneEngine.Result r = ModeController.applyVerified(
+                    this, TuneEngine.MODE_STOCK, sink);
+            new Handler(Looper.getMainLooper()).post(() -> {
+                restoring = false;
+                ModeController.requestTileUpdate(this);
+                if (r.success) {
+                    postResultNotification("ColdTune · Stock restored", ModeController.english(r.message));
+                    refreshForeground();
+                } else {
+                    startForegroundWith(currentModeFromState(),
+                            "Could not restore: " + ModeController.english(r.message));
+                }
+            });
+        }, "coldtune-restore").start();
+    }
+}

@@ -1,0 +1,42 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Full-bleed deep navy: fills the whole adaptive canvas edge to
+         edge so the Portal round mask crops only background. -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="54" android:centerY="92"
+                android:gradientRadius="86">
+                <item android:offset="0" android:color="#134E4A"/>
+                <item android:offset="0.55" android:color="#0E1E42"/>
+                <item android:offset="1" android:color="#0B1430"/>
+            </gradient>
+        </aapt:attr>
+    </path>
+    <!-- Cold Gauge exact geometry: arc center = needle pivot = hub
+         at (54,58), arc radius 26. Endpoints are the 150/30 degree
+         points on that circle, cold zone ends at the top (54,32),
+         needle starts at the hub center. Background bleeds full-bleed
+         so the round Portal mask crops only background. -->
+    <path android:fillColor="#00000000"
+        android:strokeColor="#31507E" android:strokeWidth="7"
+        android:strokeLineCap="round"
+        android:pathData="M31.48,71 A26,26 0 1,1 76.52,71"/>
+    <path android:fillColor="#00000000"
+        android:strokeColor="#22D3EE" android:strokeWidth="7"
+        android:strokeLineCap="round"
+        android:pathData="M31.48,71 A26,26 0 0,1 41,35.48"/>
+    <path android:fillColor="#00000000"
+        android:strokeColor="#4ADE80" android:strokeWidth="7"
+        android:strokeLineCap="round"
+        android:pathData="M41,35.48 A26,26 0 0,1 54,32"/>
+    <path android:fillColor="#00000000"
+        android:strokeColor="#EEF2FF" android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M54,58 L40.57,44.57"/>
+    <path android:fillColor="#4ADE80"
+        android:pathData="M54,58 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0"/>
+</vector>
