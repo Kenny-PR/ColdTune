@@ -123,6 +123,10 @@ final class CacheGuard {
                 .putLong(KEY_HEARTBEAT, System.currentTimeMillis())
                 .putInt(KEY_SESSION_DROPS, sessionDrops)
                 .commit();
+        // Same beat, as a file: the detached revival watchdog
+        // script cannot read SharedPreferences, so it watches this
+        // file's mtime/content to tell a live service from a kill.
+        RevivalWatchdog.beatFile(ctx);
     }
 
     static int persistedDrops(Context ctx) {

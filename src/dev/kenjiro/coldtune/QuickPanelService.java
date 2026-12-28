@@ -94,6 +94,7 @@ public class QuickPanelService extends AccessibilityService {
     private final Icons.IconView[] modeIconViews = new Icons.IconView[5];
     private TextView headerClockView;
     private TextView bigTempView;
+    private TextView tempLabelView;
     private TextView heroMetaView;
     private Icons.StepDotsView heroDotsView;
     private long heroDotsChangeAtMs = -1L;
@@ -231,8 +232,20 @@ public class QuickPanelService extends AccessibilityService {
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         // The system rebinds accessibility after a process kill, so
         // this is a revival path for Cache Guard (DroidDeck memory
-        // pressure killed ColdTune, 2026-12-28).
-        reviveGuard("accessibility rebind");
+        // pressure killed ColdTune, 2026-12-28). Refresh the
+        // survival service even if it claims to be running: after
+        // a spike kill the accessibility bind may be the first
+        // thing back, and refresh re-arms the fallback alarm and
+        // re-ensures the detached revival watchdog. (The watchdog
+        // is primary now; this bind can lag until something else,
+        // like a tile tap, binds the process.)
+        if (ColdTuneService.panelSurvival(this)
+                || CacheGuard.isEnabled(this)) {
+            RestartReceiver.arm(this);
+            RevivalWatchdog.ensure(this, true, null);
+            try { ColdTuneService.refresh(this); }
+            catch (Exception ignored) { }
+        }
     }
 
     /** Revive the survival foreground service (Quick Panel and/or
@@ -241,11 +254,16 @@ public class QuickPanelService extends AccessibilityService {
      *  panel open, so a dead service is restarted at the first
      *  moment the user reaches for the panel. */
     private void reviveGuard(String why) {
-        if ((ColdTuneService.panelSurvival(this)
-                || CacheGuard.isEnabled(this))
-                && !ColdTuneService.running) {
-            try { ColdTuneService.refresh(this); }
-            catch (Exception ignored) { }
+        if (ColdTuneService.panelSurvival(this)
+                || CacheGuard.isEnabled(this)) {
+            // Keep the detached watchdog launched even when the
+            // service is alive; refresh the service itself only
+            // when it is gone, to avoid FGS churn on every press.
+            RevivalWatchdog.ensure(this, false, null);
+            if (!ColdTuneService.running) {
+                try { ColdTuneService.refresh(this); }
+                catch (Exception ignored) { }
+            }
         }
     }
 
@@ -348,6 +366,7 @@ public class QuickPanelService extends AccessibilityService {
                 || CacheGuard.isEnabled(this)) {
             CacheGuard.beat(this);
             RestartReceiver.arm(this);
+            RevivalWatchdog.ensure(this, true, null);
         }
         super.onDestroy();
     }
@@ -800,7 +819,8 @@ public class QuickPanelService extends AccessibilityService {
         tempBlock.setOrientation(LinearLayout.VERTICAL);
         bigTempView = text("—°C", 30, Theme.text(), true);
         tempBlock.addView(bigTempView);
-        tempBlock.addView(text("CPU live", 11, Theme.muted(), false));
+        tempLabelView = text("CPU live", 11, Theme.muted(), false);
+        tempBlock.addView(tempLabelView);
         hero.addView(tempBlock);
         LinearLayout fpsBlock = new LinearLayout(this);
         fpsBlock.setOrientation(LinearLayout.VERTICAL);
@@ -951,26 +971,9 @@ public class QuickPanelService extends AccessibilityService {
         stack.addView(fanView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        autoCardSub = null;
-        headerClockView = null;
-        bigTempView = null;
-        heroMetaView = null;
-        heroDotsView = null;
-        fpsView = null;
-        heroRamView = null;
-        ledRowValue = null;
-        hudButton = null;
-        hudButtonIcon = null;
-        hudButtonLabel = null;
-        ledMenuRow = null;
-        fanMenuRow = null;
-        fanRowValue = null;
-        fanTitleIcon = null;
-        headerBatteryView = null;
-        ledPreview = null;
-        ledRgbText = null;
-        statusView = null;
-        applyingAnimator = null;
+        // Keep hero/action view references alive while panel is open;
+        // nulling them here made updateStats() return immediately and
+        // left the temperature placeholder forever (Kenjiro 2026-12-28).
         panelSections.clear();
         for (int i = 0; i < content.getChildCount(); i++) {
             panelSections.add(content.getChildAt(i));
@@ -2297,28 +2300,13 @@ public class QuickPanelService extends AccessibilityService {
     private void updateStats() {
         if (bigTempView == null) return;
         refreshHudButton();
-        double cpuTemp = -1;
-        try {
-            File[] zones = new File(TuneEngine.THERMAL_DIR).listFiles(
-                    (dir, name) -> name.startsWith("thermal_zone"));
-            if (zones != null) {
-                for (File z : zones) {
-                    String type = TuneEngine.readFile(z.getAbsolutePath() + "/type").value;
-                    if (type == null || !type.toLowerCase(Locale.US).contains("cpu")) continue;
-                    Long raw = TuneEngine.parseLong(
-                            TuneEngine.readFile(z.getAbsolutePath() + "/temp").value);
-                    if (raw == null) continue;
-                    double c = raw > 1000 ? raw / 1000.0 : raw;
-                    if (c >= 10 && c <= 110 && c > cpuTemp) cpuTemp = c;
-                }
-            }
-        } catch (Exception ignored) { }
+        Thermal.Reading temp = Thermal.read(this);
         Intent batt = null;
         try {
             batt = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         } catch (Exception ignored) { }
-        if (cpuTemp > 0) {
-            String t = String.format(Locale.US, "%.0f°C", cpuTemp);
+        if (temp != null) {
+            String t = temp.text();
             if (!t.equals(lastTempText) && !lastTempText.isEmpty()
                     && QuickPanel.animationsEnabled(this)) {
                 bigTempView.setAlpha(0.45f);
@@ -2327,10 +2315,9 @@ public class QuickPanelService extends AccessibilityService {
             }
             lastTempText = t;
             bigTempView.setText(t);
-        } else if (batt != null) {
-            int bt = batt.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
-            bigTempView.setText(bt >= 0
-                    ? String.format(Locale.US, "%.0f°C", bt / 10.0) : "—°C");
+            if (tempLabelView != null) {
+                tempLabelView.setText(temp.battery ? "Battery" : temp.label + " live");
+            }
         } else {
             bigTempView.setText("—°C");
         }

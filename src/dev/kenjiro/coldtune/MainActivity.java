@@ -1819,7 +1819,7 @@ public class MainActivity extends Activity {
                 }));
 
         content.addView(settingsRow("About ColdTune",
-                "Version 1.0.1 · Created by Kenny-PR", chevronIcon(),
+                "Version 1.0.2-revival-5s-test · Created by Kenny-PR", chevronIcon(),
                 () -> togglePanel(aboutSheet, gearBtn)));
 
         settingsCloseBtn = new Button(this);
@@ -2225,7 +2225,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.1 · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2-revival-5s-test · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -2729,32 +2729,13 @@ public class MainActivity extends Activity {
     }
 
     private void updateChips() {
-        double cpuTemp = -1;
-        try {
-            File[] zones = new File(TuneEngine.THERMAL_DIR).listFiles(
-                    (dir, name) -> name.startsWith("thermal_zone"));
-            if (zones != null) {
-                for (File z : zones) {
-                    String type = TuneEngine.readFile(z.getAbsolutePath() + "/type").value;
-                    if (type == null || !type.toLowerCase(Locale.US).contains("cpu")) continue;
-                    Long raw = TuneEngine.parseLong(
-                            TuneEngine.readFile(z.getAbsolutePath() + "/temp").value);
-                    if (raw == null) continue;
-                    double c = raw > 1000 ? raw / 1000.0 : raw;
-                    if (c >= 10 && c <= 110 && c > cpuTemp) cpuTemp = c;
-                }
-            }
-        } catch (Exception ignored) { }
+        Thermal.Reading temp = Thermal.read(this);
         Intent batt = null;
         try {
             batt = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         } catch (Exception ignored) { }
-        if (cpuTemp > 0) {
-            chips[0].setText(String.format(Locale.US, "%.0f°C CPU", cpuTemp));
-        } else if (batt != null) {
-            int bt = batt.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
-            chips[0].setText(bt >= 0
-                    ? String.format(Locale.US, "%.0f°C battery", bt / 10.0) : "— °C");
+        if (temp != null) {
+            chips[0].setText(temp.text() + " " + temp.label.toLowerCase(Locale.US));
         } else {
             chips[0].setText("— °C");
         }

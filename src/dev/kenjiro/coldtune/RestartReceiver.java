@@ -20,11 +20,24 @@ import android.os.SystemClock;
  * a hand-written negative oom_score_adj that could kill the game)
  * and beats a persisted heartbeat every 5 s. This alarm checks
  * every ~10 s and revives the service if the heartbeat is stale or
- * the service instance is gone, then re-arms. Inexact window alarm:
- * no exact-alarm permission, no wakeup spam. Android may still
- * refuse a background foreground-service start; that refusal is
- * logged, and accessibility rebind + panel open + app resume are
- * the other revival paths.
+ * the service instance is gone, then re-arms.
+ *
+ * This alarm is now the fallback, not the primary revival: the
+ * tester v1.0.1 spike kill never returned, because an inexact
+ * window alarm can be deferred under pressure and Android 13 can
+ * refuse the background foreground-service start it attempts.
+ * Primary revival is the detached PServer watchdog script in
+ * RevivalWatchdog, which starts the service as root. This alarm
+ * also re-ensures that script whenever it fires.
+ *
+ * Exact alarms: SCHEDULE_EXACT_ALARM is declared so the user may
+ * grant "Alarms & reminders" in system settings, but ColdTune
+ * never prompts for it and never requires it. Only if the grant
+ * already exists does arm() use setExactAndAllowWhileIdle;
+ * otherwise it stays an inexact window alarm. USE_EXACT_ALARM was
+ * evaluated and rejected: it auto-grants, but it is meant for
+ * alarm-clock/calendar apps whose core function is exact alarms,
+ * which ColdTune is not.
  */
 public class RestartReceiver extends BroadcastReceiver {
 
@@ -39,9 +52,22 @@ public class RestartReceiver extends BroadcastReceiver {
     static void arm(Context ctx) {
         AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
         if (am == null) return;
+        long trigger = SystemClock.elapsedRealtime() + INTERVAL_MS;
+        // Exact only when the user has already granted it in system
+        // settings; never prompt, never require it. The detached
+        // watchdog script is the primary revival either way.
+        try {
+            if (am.canScheduleExactAlarms()) {
+                am.setExactAndAllowWhileIdle(
+                        AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                        trigger, pending(ctx));
+                return;
+            }
+        } catch (SecurityException ignored) {
+            // Grant revoked between check and set: fall through.
+        }
         am.setWindow(AlarmManager.ELAPSED_REALTIME_WAKEUP,
-                SystemClock.elapsedRealtime() + INTERVAL_MS, 5_000,
-                pending(ctx));
+                trigger, 5_000, pending(ctx));
     }
 
     static void disarm(Context ctx) {
@@ -57,7 +83,14 @@ public class RestartReceiver extends BroadcastReceiver {
     }
 
     @Override public void onReceive(Context ctx, Intent intent) {
-        if (!needed(ctx)) { disarm(ctx); return; }
+        if (!needed(ctx)) {
+            disarm(ctx);
+            RevivalWatchdog.stop(ctx);
+            return;
+        }
+        // If this process is alive to receive the alarm, make sure
+        // the primary (detached script) watchdog is launched too.
+        RevivalWatchdog.ensure(ctx, false, null);
         long beat = CacheGuard.heartbeatMs(ctx);
         long age = System.currentTimeMillis() - beat;
         boolean dead = !ColdTuneService.running

@@ -4,9 +4,71 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
-## Changelog — v1.0.1
+## Changelog — v1.0.2-revival-5s-test (tester build, not published)
 
-versionCode: 54
+versionCode: 58
+
+- Revival watchdog now checks every 5 s instead of every 10 s
+  (Kenjiro, 2026-12-28). The service heartbeat remains every 5 s.
+  A missing process is revived once its heartbeat is over 6 s old
+  (one missed beat plus grace); a heartbeat over 15 s old (three
+  missed beats) is revived even if a process remains. Revive
+  attempts keep a 15 s cooldown to avoid command spam while the
+  service restarts. The loop is a shell `sleep 5`, so battery cost
+  is negligible. Expected revival is roughly 1–11 s after a spike
+  kill (typically around 6 s), depending on where the kill lands
+  between heartbeats and checks; device testing still decides.
+
+## Changelog — v1.0.2-revival-test (tester build, not published)
+
+versionCode: 57
+
+- Revival fix for the v1.0.1 spike kill that never came back until
+  the QS tile was tapped. The inexact watchdog alarm can be
+  deferred under memory pressure, Android 13 can refuse its
+  background foreground-service start, and accessibility is not
+  rebound until something else binds the process. Primary revival
+  is now a small detached watchdog script generated into the app's
+  internal files and launched through PServer while the Quick
+  Panel and/or Cache Guard is on: every 10 s it checks the
+  heartbeat file the service beats every 5 s (mtime, epoch content
+  as fallback) and whether the ColdTune process exists, and if the
+  process is gone with a heartbeat over 8 s old, or the heartbeat
+  is over 20 s old, it runs `am start-foreground-service` for
+  ColdTune's own service only, as root, at most once per 20 s,
+  logging every attempt to `revival-watchdog.log` (shown in Copy
+  report). Single instance via flock/mkdir lock + pid check, stale
+  locks reclaimed, stop file + enabled file removed when panel and
+  guard are both off (script exits within 10 s), force-stopped app
+  is never revived, no `oom_score_adj` changes and no other package
+  is touched. Launched on service start, panel/guard enable,
+  accessibility rebind, tile tap and boot, re-ensured every 60 s
+  from the service heartbeat.
+- Alarm fallback kept: exact alarm only if the user has already
+  granted "Alarms & reminders" (`SCHEDULE_EXACT_ALARM` declared,
+  never prompted, never required); otherwise the inexact window
+  alarm as before. `USE_EXACT_ALARM` evaluated and rejected — it
+  auto-grants but is meant for alarm-clock/calendar apps.
+- Accessibility rebind now always refreshes the survival service
+  and re-ensures the watchdog, not only when the service looks
+  dead.
+- Honest limit: revival lands roughly 10–25 s after a kill, not
+  instantly, and still depends on PServer being alive to launch
+  the script in the first place; without PServer only the alarm
+  fallback remains.
+
+## Changelog — v1.0.1 (replacement build)
+
+versionCode: 56
+
+- Quick panel CPU temperature fixed (panel view references were nulled after build, leaving the placeholder); temperature no longer shows "--": temperature
+  reading now scans every thermal zone (cpu/cluster/soc/tsens and
+  more), handles milli/centi/deci units, keeps the last good value
+  through transient failures, falls back to a PServer read when
+  direct sysfs fails, and only then to battery temperature,
+  labeled Battery. Same fix in main screen, FPS HUD and Auto logs.
+
+## Changelog — v1.0.1
 
 - RAM survival, stronger: tester log (GameNative, 6.5 GB used) showed
   LOW MEMORY kills every few seconds despite the foreground service.

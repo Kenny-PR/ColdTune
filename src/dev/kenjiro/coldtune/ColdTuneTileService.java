@@ -30,6 +30,13 @@ public class ColdTuneTileService extends TileService {
 
     @Override public void onClick() {
         super.onClick();
+        // A tile tap binds the process and revived ColdTune after
+        // the tester spike kill; use that moment to also make sure
+        // the detached revival watchdog is launched for next time.
+        if (RestartReceiver.needed(this)) {
+            RestartReceiver.arm(this);
+            RevivalWatchdog.ensure(this, true, null);
+        }
         if (ModeController.APPLYING.get()) {
             Toast.makeText(this, "ColdTune is already applying a mode…",
                     Toast.LENGTH_SHORT).show();

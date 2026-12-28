@@ -461,25 +461,8 @@ public final class AutoFps {
     }
 
     static String tempLine(Context ctx) {
-        double best = -1;
-        try {
-            File[] zones = new File(TuneEngine.THERMAL_DIR).listFiles(
-                    (dir, name) -> name.startsWith("thermal_zone"));
-            if (zones != null) {
-                for (File z : zones) {
-                    String type = TuneEngine.readFile(
-                            z.getAbsolutePath() + "/type").value;
-                    if (type == null
-                            || !type.toLowerCase(Locale.US).contains("cpu")) continue;
-                    Long raw = TuneEngine.parseLong(TuneEngine.readFile(
-                            z.getAbsolutePath() + "/temp").value);
-                    if (raw == null) continue;
-                    double c = raw > 1000 ? raw / 1000.0 : raw;
-                    if (c >= 10 && c <= 110 && c > best) best = c;
-                }
-            }
-        } catch (Exception ignored) { }
-        return best > 0 ? String.format(Locale.US, "%.0f°C", best) : "—°C";
+        double c = Thermal.cpuCelsius(ctx);
+        return c > 0 ? String.format(Locale.US, "%.0f°C", c) : "—°C";
     }
 
     static String wattsLine(Context ctx) {

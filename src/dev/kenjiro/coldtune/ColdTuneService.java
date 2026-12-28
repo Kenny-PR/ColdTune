@@ -73,9 +73,20 @@ public class ColdTuneService extends Service {
     private volatile boolean watcherRunning;
     private Thread watcherThread;
     private final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
+    private int heartbeatCount;
     private final Runnable heartbeat = new Runnable() {
         @Override public void run() {
             CacheGuard.beat(ColdTuneService.this);
+            // Every 60 s while survival is needed: re-ensure the
+            // detached revival watchdog (covers PServer not being
+            // up at boot and a watchdog that died while we were
+            // dead; launch itself is throttled inside ensure) and
+            // re-arm the fallback alarm.
+            if (++heartbeatCount % 12 == 0
+                    && RestartReceiver.needed(ColdTuneService.this)) {
+                RestartReceiver.arm(ColdTuneService.this);
+                RevivalWatchdog.ensure(ColdTuneService.this, false, logSink());
+            }
             heartbeatHandler.postDelayed(this, 5_000);
         }
     };
@@ -148,6 +159,14 @@ public class ColdTuneService extends Service {
             logLastExitReason();
             CacheGuard.beat(this);
             RestartReceiver.arm(this);
+            // Primary revival: detached PServer watchdog script.
+            RevivalWatchdog.ensure(this, true, logSink());
+        } else {
+            // Service started for a mode/tile only, or panel/guard
+            // was turned off while we were dead: no survival scope,
+            // so no watchdog and no fallback alarm.
+            RestartReceiver.disarm(this);
+            RevivalWatchdog.stop(this);
         }
     }
 
@@ -207,6 +226,7 @@ public class ColdTuneService extends Service {
                     + "watchdog will revive the service.");
             CacheGuard.beat(this);
             RestartReceiver.arm(this);
+            RevivalWatchdog.ensure(this, true, logSink());
         }
         super.onTaskRemoved(rootIntent);
     }
@@ -427,8 +447,16 @@ public class ColdTuneService extends Service {
         int mode = persistedMode();
         foregroundMode = mode;
         if (guard) startWatcher(); else stopWatcher();
-        if (guard || panel) RestartReceiver.arm(this);
-        else RestartReceiver.disarm(this);
+        if (guard || panel) {
+            RestartReceiver.arm(this);
+            RevivalWatchdog.ensure(this, false, logSink());
+        } else {
+            // Panel+guard both off: stop file makes the detached
+            // watchdog exit within one 5 s loop, even if a mode
+            // keeps this foreground service alive.
+            RestartReceiver.disarm(this);
+            RevivalWatchdog.stop(this);
+        }
         if (auto) {
             AutoFps.start(this, logSink(), () ->
                     new Handler(Looper.getMainLooper()).post(
@@ -493,6 +521,7 @@ public class ColdTuneService extends Service {
                     + "still needed; watchdog armed for revival.");
             CacheGuard.beat(this);
             RestartReceiver.arm(this);
+            RevivalWatchdog.ensure(this, true, logSink());
         }
         super.onDestroy();
     }

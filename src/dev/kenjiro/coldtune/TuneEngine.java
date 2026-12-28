@@ -1762,6 +1762,8 @@ public final class TuneEngine {
                 .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
         sb.append("ro.soc.model: ").append(getProp("ro.soc.model")).append('\n');
         sb.append(probePServer()).append('\n');
+        Thermal.Reading tr = Thermal.read(ctx);
+        sb.append("Temperature source: ").append(tr == null ? "none" : tr.label + " " + tr.text()).append('\n');
         sb.append("Estado detectado: ").append(d.kind)
                 .append(d.mode >= 0 ? " (" + MODE_NAMES[d.mode] + ")" : "")
                 .append(d.detail.isEmpty() ? "" : " — " + d.detail).append('\n');
@@ -1837,6 +1839,7 @@ public final class TuneEngine {
         }
         sb.append(logText == null || logText.isEmpty()
                 ? "Todavía no se ha aplicado ningún modo en esta instalación.\n" : logText);
+        sb.append(RevivalWatchdog.reportSection(ctx));
 
         File dir = filesDir(ctx);
         if (dir != null) {

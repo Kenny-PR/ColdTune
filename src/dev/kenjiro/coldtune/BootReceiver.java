@@ -22,6 +22,12 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         if (CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx)) {
+            // Arm every revival path at boot: fallback alarm plus
+            // the detached watchdog script (its launch retries from
+            // the service heartbeat if PServer is not up yet), then
+            // start the survival service itself.
+            RestartReceiver.arm(ctx);
+            RevivalWatchdog.ensure(ctx, true, null);
             try { ColdTuneService.refresh(ctx); } catch (Exception ignored) { }
         }
         if (!ModeController.isBootReapply(ctx)) return;
