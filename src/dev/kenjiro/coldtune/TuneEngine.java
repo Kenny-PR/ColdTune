@@ -86,6 +86,164 @@ public final class TuneEngine {
     public static final long[] STOCK_CAPS = {2016000L, 2803200L, 2956800L};
     public static final long STOCK_PRIME_ALT = 3187200L;
     public static final long STOCK_GPU = 680000000L;
+
+    // ---- OP3 beta (v1.1.0-beta-op3, experimental, unconfirmed) ----
+    // CQ8725S (Odin 3 / Odin 3 Portal): 2 clusters policy0 (6 cores,
+    // 3.53 GHz) + policy6 (2 prime, 4.32 GHz), Adreno 830 to 1100 MHz.
+    // Manual caps = ClusterTune bundled CQ8725S profiles (MIT, credited):
+    // Large->Cold, Medium->Balanced, Small->Performance. GPU/Auto steps
+    // are snapped DOWN to the device's own live available-frequency
+    // tables (PULSE concept, own code; no GPL code), never invented and
+    // never above stock. QCS8550 values above remain exact/unchanged.
+    public static String socModel() { return getProp("ro.soc.model"); }
+    private static volatile String[] discoveredPolicies;
+    /** Discover actual cpufreq policies from sysfs, sorted numerically.
+     *  Tester report 2026-12-28: OP3 exposes policy0+policy6, never
+     *  policy3/policy7. Topology is authoritative if the SoC property
+     *  is late/unreadable; a topology/SoC mismatch disables tuning. */
+    public static String[] discoveredPolicies() {
+        String[] cached = discoveredPolicies;
+        if (cached != null) return cached.clone();
+        java.util.TreeMap<Integer,String> found = new java.util.TreeMap<>();
+        try {
+            File[] kids = new File(CPUFREQ_DIR).listFiles();
+            if (kids != null) for (File f : kids) {
+                String n = f.getName();
+                if (n.matches("policy[0-9]+")) {
+                    try { found.put(Integer.parseInt(n.substring(6)), n); }
+                    catch (Exception ignored) { }
+                }
+            }
+        } catch (Exception ignored) { }
+        String[] out = found.isEmpty()
+                ? ("CQ8725S".equals(socModel()) ? new String[]{"policy0","policy6"} : POLICIES)
+                : found.values().toArray(new String[0]);
+        discoveredPolicies = out;
+        return out.clone();
+    }
+    private static boolean topologyIs(String... expected) {
+        return Arrays.equals(discoveredPolicies(), expected);
+    }
+    public static boolean isOp3() {
+        return "CQ8725S".equals(socModel()) || topologyIs("policy0", "policy6");
+    }
+    public static boolean tuningSupported() {
+        String soc = socModel();
+        if (topologyIs("policy0", "policy6"))
+            return "CQ8725S".equals(soc) || !("QCS8550".equals(soc));
+        if (topologyIs("policy0", "policy3", "policy7"))
+            return "QCS8550".equals(soc) || !("CQ8725S".equals(soc));
+        return false;
+    }
+    public static int policyCount() { return policies().length; }
+    public static String[] policies() {
+        String[] found = discoveredPolicies();
+        if (Arrays.equals(found, new String[]{"policy0","policy6"})
+                || Arrays.equals(found, POLICIES)) return found;
+        return isOp3() ? new String[]{"policy0", "policy6"} : POLICIES;
+    }
+    public static String[] relatedExpected() {
+        return isOp3() ? new String[]{"0 1 2 3 4 5", "6 7"} : RELATED;
+    }
+    public static String[] clusterNames() {
+        return isOp3() ? new String[]{"Performance", "Prime"} : CLUSTER_NAMES;
+    }
+    public static long[] stockCaps() {
+        return isOp3() ? new long[]{3532800L, 4320000L} : STOCK_CAPS;
+    }
+    public static long stockGpu() { return isOp3() ? 1100000000L : STOCK_GPU; }
+    public static long[] modeCaps(int mode) {
+        if (!isOp3()) return MODE_CAPS[mode].clone();
+        switch (mode) {
+            case MODE_FRIO: return new long[]{1785600L, 1958400L};
+            case MODE_EQUILIBRADO: return new long[]{2227200L, 2246400L};
+            case MODE_RENDIMIENTO: return new long[]{2745600L, 3072000L};
+            default: return new long[]{0L, 0L};
+        }
+    }
+    private static long snapDown(String list, long target) {
+        long best = 0;
+        if (list != null) for (String t : list.trim().split("\\s+")) {
+            Long v = parseLong(t);
+            if (v != null && v <= target && v > best) best = v;
+        }
+        return best;
+    }
+    private static long snapUp(String list, long target) {
+        long best = 0;
+        if (list != null) for (String t : list.trim().split("\\s+")) {
+            Long v = parseLong(t);
+            if (v != null && v >= target && (best == 0 || v < best)) best = v;
+        }
+        return best;
+    }
+    public static final String OP3_GPU_STEPS =
+            "1100000000 1050000000 967000000 900000000 832000000 734000000 "
+            + "660000000 607000000 525000000 443000000 389000000 342000000 "
+            + "222000000 160000000";
+    public static long modeGpu(int mode) {
+        if (!isOp3()) return MODE_GPU[mode];
+        double frac = mode == MODE_FRIO ? 0.55 : mode == MODE_EQUILIBRADO ? 0.70
+                : mode == MODE_RENDIMIENTO ? 0.85 : 0;
+        if (frac == 0) return 0;
+        return snapDown(cachedGpuAvail != null ? cachedGpuAvail : OP3_GPU_STEPS,
+                (long) (stockGpu() * frac));
+    }
+    public static long floor(int i) {
+        if (!isOp3()) return FLOORS[i];
+        String avail = cachedAvail != null && i < cachedAvail.length ? cachedAvail[i] : null;
+        if (avail == null) avail = readFile(CPUFREQ_DIR + "/" + policies()[i]
+                + "/scaling_available_frequencies").value;
+        if (avail == null) return Long.MAX_VALUE;
+        long low = snapUp(avail, 1);
+        return low > 0 ? low : Long.MAX_VALUE;
+    }
+    /** Auto ladder: QCS8550 exact table in AutoFps; OP3 interpolated
+     *  Cold->stock and snapped down to live tables. */
+    public static long[] autoCaps(Context ctx, int step) {
+        if (!isOp3()) return AutoFps.LADDER_CAPS[step];
+        Snapshot sn = readSnapshot(ctx);
+        State st = ctx != null ? loadState(ctx) : null;
+        long[] cold = modeCaps(MODE_FRIO);
+        long[] top = stockCaps();
+        double f = step / 7.0;
+        long[] caps = new long[2];
+        for (int i = 0; i < 2; i++) {
+            long target = cold[i] + (long) ((top[i] * 0.92 - cold[i]) * f);
+            caps[i] = snapDown(sn.avail[i], target);
+            if (caps[i] < cold[i]) caps[i] = cold[i];
+            if (st != null && st.hasOriginals)
+                caps[i] = Math.min(caps[i], st.originals[i * 2 + 1]);
+        }
+        return caps;
+    }
+    public static long autoGpu(Context ctx, int step) {
+        if (!isOp3()) return AutoFps.LADDER_GPU[step];
+        Snapshot sn = readSnapshot(ctx);
+        double frac = 0.55 + 0.45 * (step / 7.0);
+        long g = snapDown(sn.gpuAvail != null ? sn.gpuAvail : OP3_GPU_STEPS,
+                (long) (stockGpu() * frac));
+        if (g <= 0) g = stockGpu();
+        State st = ctx != null ? loadState(ctx) : null;
+        if (st != null && st.hasOriginals) g = Math.min(g, st.originals[6]);
+        return g;
+    }
+    /** Effective caps never raise above the captured OP3 baseline.
+     *  The tester unit sat at policy0 2227200 (ClusterTune Medium cap
+     *  or an AYN cap; unproven), so that current state is the restore
+     *  baseline and modes/Auto only lower from it. QCS8550 unchanged
+     *  because its captured Stock is the hardware stock. */
+    public static long[] effectiveModeCaps(int mode, State st) {
+        long[] caps = modeCaps(mode);
+        if (st != null && st.hasOriginals)
+            for (int i = 0; i < caps.length; i++)
+                caps[i] = Math.min(caps[i], st.originals[i * 2 + 1]);
+        return caps;
+    }
+    public static long effectiveModeGpu(int mode, State st) {
+        long gpu = modeGpu(mode);
+        return st != null && st.hasOriginals ? Math.min(gpu, st.originals[6]) : gpu;
+    }
     /** True while any apply/restore (app, tile, boot, notification) runs.
      *  Detection must not recapture originals or clear state mid-apply. */
     public static final AtomicBoolean APPLY_IN_PROGRESS = new AtomicBoolean(false);
@@ -136,18 +294,10 @@ public final class TuneEngine {
     public static State loadState(Context ctx) {
         State s = new State();
         SharedPreferences p = prefs(ctx);
-        boolean ok = true;
-        for (int i = 0; i < 7; i++) {
-            s.originals[i] = p.getLong("orig" + i, -1);
-            if (s.originals[i] <= 0) ok = false;
-        }
-        s.hasOriginals = ok;
-        boolean mok = true;
-        for (int i = 0; i < 6; i++) {
-            s.originalModes[i] = p.getInt("origMode" + i, -1);
-            if (s.originalModes[i] < 0) mok = false;
-        }
-        s.hasOriginalModes = mok;
+        for (int i = 0; i < 7; i++) s.originals[i] = p.getLong("orig" + i, -1);
+        for (int i = 0; i < 6; i++) s.originalModes[i] = p.getInt("origMode" + i, -1);
+        s.hasOriginals = originalsValid(s);
+        s.hasOriginalModes = originalModesValid(s);
         s.activeModeId = p.getString("activeMode", "");
         if (s.activeModeId == null) s.activeModeId = "";
         if (!s.hasOriginals) {
@@ -186,16 +336,24 @@ public final class TuneEngine {
                     }
                 }
             }
-            s.hasOriginals = true;
-            for (long v : s.originals) if (v <= 0) s.hasOriginals = false;
-            s.hasOriginalModes = true;
-            for (int v : s.originalModes) if (v < 0) s.hasOriginalModes = false;
+            s.hasOriginals = originalsValid(s);
+            s.hasOriginalModes = originalModesValid(s);
             return s;
         } catch (Exception e) {
             return null;
         }
     }
 
+    public static boolean originalsValid(State s) {
+        for (int i = 0; i < policyCount(); i++)
+            if (s.originals[i * 2] <= 0 || s.originals[i * 2 + 1] <= 0) return false;
+        return s.originals[6] > 0;
+    }
+    public static boolean originalModesValid(State s) {
+        for (int i = 0; i < policyCount() * 2; i++)
+            if (s.originalModes[i] < 0) return false;
+        return true;
+    }
     public static void persistState(Context ctx, State s) {
         SharedPreferences.Editor ed = prefs(ctx).edit();
         for (int i = 0; i < 7; i++) ed.putLong("orig" + i, s.originals[i]);
@@ -339,8 +497,8 @@ public final class TuneEngine {
     /** vals[i] = min,max,cur for policy i; vals[3] = gpu clk, gpu max, -1. -1 = unreadable. */
     public static long[][] readVals() {
         long[][] vals = new long[4][3];
-        for (int i = 0; i < 3; i++) {
-            String base = CPUFREQ_DIR + "/" + POLICIES[i];
+        for (int i = 0; i < policyCount(); i++) {
+            String base = CPUFREQ_DIR + "/" + policies()[i];
             Long min = parseLong(readFile(base + "/scaling_min_freq").value);
             Long max = parseLong(readFile(base + "/scaling_max_freq").value);
             Long cur = parseLong(readFile(base + "/scaling_cur_freq").value);
@@ -358,8 +516,8 @@ public final class TuneEngine {
 
     public static int[] readModes() {
         int[] modes = new int[6];
-        for (int i = 0; i < 3; i++) {
-            String base = CPUFREQ_DIR + "/" + POLICIES[i];
+        for (int i = 0; i < policyCount(); i++) {
+            String base = CPUFREQ_DIR + "/" + policies()[i];
             modes[i * 2] = modeOf(base + "/scaling_min_freq");
             modes[i * 2 + 1] = modeOf(base + "/scaling_max_freq");
         }
@@ -384,6 +542,7 @@ public final class TuneEngine {
         public final int[] modes = new int[6];
         public final String[] related = new String[3];
         public final String[] avail = new String[3];
+        public final String[] governors = new String[3];
         public final long[] cpuMax = new long[3];
         public String gpuAvail;
         public boolean privileged; // values came from the PServer read script
@@ -408,10 +567,11 @@ public final class TuneEngine {
             sn.gpuAvail = cachedGpuAvail;
             return sn;
         }
-        for (int i = 0; i < 3; i++) {
-            String base = CPUFREQ_DIR + "/" + POLICIES[i];
+        for (int i = 0; i < policyCount(); i++) {
+            String base = CPUFREQ_DIR + "/" + policies()[i];
             sn.related[i] = readFile(base + "/related_cpus").value;
             sn.avail[i] = readFile(base + "/scaling_available_frequencies").value;
+            sn.governors[i] = readFile(base + "/scaling_governor").value;
             Long cm = parseLong(readFile(base + "/cpuinfo_max_freq").value);
             sn.cpuMax[i] = cm != null ? cm : -1;
         }
@@ -421,7 +581,7 @@ public final class TuneEngine {
     }
 
     private static boolean snapshotComplete(Snapshot sn) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             if (sn.vals[i][0] <= 0 || sn.vals[i][1] <= 0) return false;
             if (sn.modes[i * 2] < 0 || sn.modes[i * 2 + 1] < 0) return false;
             if (sn.related[i] == null || sn.avail[i] == null || sn.cpuMax[i] <= 0) return false;
@@ -431,7 +591,7 @@ public final class TuneEngine {
 
     private static void cacheStatic(Snapshot sn) {
         if (cachedRelated != null) return;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             if (sn.related[i] == null || sn.avail[i] == null || sn.cpuMax[i] <= 0) return;
         }
         if (sn.gpuAvail == null) return;
@@ -470,6 +630,8 @@ public final class TuneEngine {
             if (priv != null) {
                 cachedPriv = priv;
                 cachedPrivAt = System.currentTimeMillis();
+                if (priv.avail[0] != null) cachedAvail = priv.avail.clone();
+                if (priv.gpuAvail != null) cachedGpuAvail = priv.gpuAvail;
                 cacheStatic(priv);
                 cachedSnapshot = priv;
                 cachedSnapshotAt = System.currentTimeMillis();
@@ -491,23 +653,25 @@ public final class TuneEngine {
             sb.append("TMP='").append(dir.getAbsolutePath()).append("/readback.tmp'\n");
             sb.append("{\n");
             sb.append("echo token=").append(token).append('\n');
-            for (int i = 0; i < 3; i++) {
-                String base = CPUFREQ_DIR + "/" + POLICIES[i];
-                sb.append("echo ").append(POLICIES[i]).append(".min=$(cat ")
+            for (int i = 0; i < policyCount(); i++) {
+                String base = CPUFREQ_DIR + "/" + policies()[i];
+                sb.append("echo ").append(policies()[i]).append(".min=$(cat ")
                         .append(base).append("/scaling_min_freq 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".max=$(cat ")
+                sb.append("echo ").append(policies()[i]).append(".max=$(cat ")
                         .append(base).append("/scaling_max_freq 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".cur=$(cat ")
+                sb.append("echo ").append(policies()[i]).append(".cur=$(cat ")
                         .append(base).append("/scaling_cur_freq 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".related=$(cat ")
+                sb.append("echo ").append(policies()[i]).append(".related=$(cat ")
                         .append(base).append("/related_cpus 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".avail=$(cat ")
+                sb.append("echo ").append(policies()[i]).append(".avail=$(cat ")
                         .append(base).append("/scaling_available_frequencies 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".cpumax=$(cat ")
+                sb.append("echo ").append(policies()[i]).append(".governor=$(cat ")
+                        .append(base).append("/scaling_governor 2>/dev/null)\n");
+                sb.append("echo ").append(policies()[i]).append(".cpumax=$(cat ")
                         .append(base).append("/cpuinfo_max_freq 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".minmode=$(stat -c %a ")
+                sb.append("echo ").append(policies()[i]).append(".minmode=$(stat -c %a ")
                         .append(base).append("/scaling_min_freq 2>/dev/null)\n");
-                sb.append("echo ").append(POLICIES[i]).append(".maxmode=$(stat -c %a ")
+                sb.append("echo ").append(policies()[i]).append(".maxmode=$(stat -c %a ")
                         .append(base).append("/scaling_max_freq 2>/dev/null)\n");
             }
             sb.append("echo gpu.clk=$(cat ").append(KGSL_DIR).append("/gpuclk 2>/dev/null)\n");
@@ -538,9 +702,10 @@ public final class TuneEngine {
         sn.privileged = true;
         for (int i = 0; i < 4; i++) System.arraycopy(direct.vals[i], 0, sn.vals[i], 0, 3);
         System.arraycopy(direct.modes, 0, sn.modes, 0, 6);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             sn.related[i] = direct.related[i];
             sn.avail[i] = direct.avail[i];
+            sn.governors[i] = direct.governors[i];
             sn.cpuMax[i] = direct.cpuMax[i];
         }
         sn.gpuAvail = direct.gpuAvail;
@@ -554,9 +719,9 @@ public final class TuneEngine {
             else if (k.equals("gpu.max")) { Long n = parseLong(v); if (n != null) sn.vals[3][1] = n; }
             else if (k.equals("gpu.avail")) sn.gpuAvail = v;
             else {
-                for (int i = 0; i < 3; i++) {
-                    if (!k.startsWith(POLICIES[i] + ".")) continue;
-                    String field = k.substring(POLICIES[i].length() + 1);
+                for (int i = 0; i < policyCount(); i++) {
+                    if (!k.startsWith(policies()[i] + ".")) continue;
+                    String field = k.substring(policies()[i].length() + 1);
                     Long n = parseLong(v);
                     switch (field) {
                         case "min": if (n != null) sn.vals[i][0] = n; break;
@@ -564,6 +729,7 @@ public final class TuneEngine {
                         case "cur": if (n != null) sn.vals[i][2] = n; break;
                         case "cpumax": if (n != null) sn.cpuMax[i] = n; break;
                         case "related": sn.related[i] = v; break;
+                        case "governor": sn.governors[i] = v; break;
                         case "avail": sn.avail[i] = v; break;
                         case "minmode":
                             try { sn.modes[i * 2] = Integer.parseInt(v.trim(), 8); }
@@ -584,7 +750,7 @@ public final class TuneEngine {
     /** Human caps line for unknown-state messages/reports. */
     public static String capsLine(long[][] vals) {
         StringBuilder sb = new StringBuilder("Techos leídos: ");
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             if (i > 0) sb.append(" / ");
             sb.append(vals[i][1] > 0
                     ? String.format(Locale.US, "%.2f GHz", vals[i][1] / 1_000_000.0)
@@ -593,7 +759,7 @@ public final class TuneEngine {
         sb.append(" · GPU ").append(vals[3][1] > 0
                 ? (vals[3][1] / 1_000_000) + " MHz" : "no legible");
         sb.append(" (mínimos ");
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             if (i > 0) sb.append('/');
             sb.append(vals[i][0] > 0
                     ? String.format(Locale.US, "%.2f", vals[i][0] / 1_000_000.0) : "?");
@@ -623,12 +789,14 @@ public final class TuneEngine {
      * a sanity check when readable (effective QoS mins vary); node
      * protection is a verification concern, not classification.
      */
-    public static int matchMode(long[][] vals) {
+    public static int matchMode(long[][] vals) { return matchMode(vals, null); }
+    public static int matchMode(long[][] vals, State st) {
         for (int m = 0; m < 3; m++) {
-            boolean ok = vals[3][1] == MODE_GPU[m];
-            for (int i = 0; i < 3 && ok; i++) {
-                if (vals[i][1] != MODE_CAPS[m][i]) ok = false;
-                if (vals[i][0] > MODE_CAPS[m][i]) ok = false; // min above cap: not ours
+            boolean ok = vals[3][1] == effectiveModeGpu(m, st);
+            long[] caps = effectiveModeCaps(m, st);
+            for (int i = 0; i < policyCount() && ok; i++) {
+                if (vals[i][1] != caps[i]) ok = false;
+                if (vals[i][0] > caps[i]) ok = false;
             }
             if (ok) return m;
         }
@@ -637,10 +805,14 @@ public final class TuneEngine {
 
     /** Stock caps exactly (prime 2956800 or boot cpuinfo_max 3187200). */
     private static boolean stockCaps(long[][] vals) {
-        return vals[0][1] == STOCK_CAPS[0]
-                && vals[1][1] == STOCK_CAPS[1]
-                && (vals[2][1] == STOCK_CAPS[2] || vals[2][1] == STOCK_PRIME_ALT)
-                && vals[3][1] == STOCK_GPU;
+        if (isOp3()) {
+            return vals[0][1] == stockCaps()[0] && vals[1][1] == stockCaps()[1]
+                    && vals[3][1] == stockGpu();
+        }
+        return vals[0][1] == stockCaps()[0]
+                && vals[1][1] == stockCaps()[1]
+                && (vals[2][1] == stockCaps()[2] || vals[2][1] == STOCK_PRIME_ALT)
+                && vals[3][1] == stockGpu();
     }
 
     /**
@@ -649,13 +821,35 @@ public final class TuneEngine {
      * Mins/modes do not matter: AYN pinning and node permissions differ
      * before/after reboot and between AYN performance settings.
      */
+    /** OP3 baseline-like: coherent caps on real table steps at/below
+     *  hardware stock, GPU on a real step. AYN may cap below cpuinfo
+     *  max (tester policy0 2227200) or another tuner may be present;
+     *  either way current state is captured as restore baseline and
+     *  ColdTune only lowers from it, so there is no UNKNOWN lockout. */
+    private static boolean op3BaselineLike(Snapshot sn) {
+        if (!isOp3() || !tuningSupported()) return false;
+        if (sn.vals[3][1] <= 0 || sn.vals[3][1] > stockGpu()
+                || !listContains(sn.gpuAvail != null ? sn.gpuAvail : OP3_GPU_STEPS,
+                        sn.vals[3][1])) return false;
+        for (int i = 0; i < policyCount(); i++) {
+            if (sn.vals[i][0] <= 0 || sn.vals[i][1] <= 0
+                    || sn.vals[i][0] > sn.vals[i][1]
+                    || sn.vals[i][1] > stockCaps()[i]
+                    || !listContains(sn.avail[i], sn.vals[i][1])) return false;
+            String rel = sn.related[i] != null
+                    ? sn.related[i].trim().replaceAll("\\s+", " ") : "";
+            if (!rel.isEmpty() && !relatedExpected()[i].equals(rel)) return false;
+        }
+        return true;
+    }
     private static boolean stockLike(Snapshot sn) {
+        if (isOp3()) return op3BaselineLike(sn);
         if (matchMode(sn.vals) >= 0) return false;
         if (stockCaps(sn.vals)) return true;
         long gpuTop = maxOfList(sn.gpuAvail);
         if (gpuTop > 0 && sn.vals[3][1] != gpuTop) return false;
         if (sn.vals[3][1] <= 0) return false;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             long top = maxOfList(sn.avail[i]);
             long expectedTop = Math.max(top, sn.cpuMax[i] > 0 && i > 0 ? sn.cpuMax[i] : top);
             // policy0 cpuinfo_max is its top step; policy3/7 may read
@@ -675,25 +869,28 @@ public final class TuneEngine {
      * Only called with stock-like caps, never from a capped mode.
      */
     private static boolean refreshOriginalsFromStock(State s, Snapshot sn) {
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             if (sn.vals[i][0] <= 0 || sn.vals[i][1] <= 0
                     || sn.vals[i][0] > sn.vals[i][1]) return false;
         }
         if (sn.vals[3][1] <= 0) return false;
         boolean changed = !s.hasOriginals;
-        long[] fresh = {sn.vals[0][0], sn.vals[0][1], sn.vals[1][0], sn.vals[1][1],
-                sn.vals[2][0], sn.vals[2][1], sn.vals[3][1]};
+        long[] fresh = {1, 1, 1, 1, 1, 1, sn.vals[3][1]};
+        for (int i = 0; i < policyCount(); i++) {
+            fresh[i * 2] = sn.vals[i][0];
+            fresh[i * 2 + 1] = sn.vals[i][1];
+        }
         // Boot prime may read cpuinfo_max 3187200 before AYN applies its
         // 2956800 cap; never record the higher value as Stock to restore.
-        if (fresh[5] == STOCK_PRIME_ALT) fresh[5] = STOCK_CAPS[2];
+        if (!isOp3() && fresh[5] == STOCK_PRIME_ALT) fresh[5] = STOCK_CAPS[2];
         for (int i = 0; i < 7; i++) if (s.originals[i] != fresh[i]) changed = true;
         System.arraycopy(fresh, 0, s.originals, 0, 7);
         s.hasOriginals = true;
         if (!s.hasOriginalModes) {
             boolean mok = true;
-            for (int i = 0; i < 6; i++) if (sn.modes[i] < 0) mok = false;
+            for (int i = 0; i < policyCount() * 2; i++) if (sn.modes[i] < 0) mok = false;
             if (mok) {
-                System.arraycopy(sn.modes, 0, s.originalModes, 0, 6);
+                System.arraycopy(sn.modes, 0, s.originalModes, 0, policyCount() * 2);
                 s.hasOriginalModes = true;
                 changed = true;
             }
@@ -710,7 +907,19 @@ public final class TuneEngine {
         Detection d = new Detection();
         Snapshot sn = readSnapshot(ctx);
         long[][] vals = sn.vals;
-        int m = matchMode(vals);
+        if (isOp3() && !s.hasOriginals && op3BaselineLike(sn)) {
+            d.kind = Detected.STOCK;
+            d.mode = MODE_STOCK;
+            d.detail = "Odin 3 Portal baseline captured from current limits; "
+                    + "Stock restores exactly these values.";
+            if (!APPLY_IN_PROGRESS.get()) {
+                s.activeModeId = "";
+                refreshOriginalsFromStock(s, sn);
+                persistState(ctx, s);
+            }
+            return d;
+        }
+        int m = matchMode(vals, s);
         if (m >= 0) {
             if (!s.hasOriginals) {
                 d.kind = Detected.UNREGISTERED;
@@ -773,9 +982,10 @@ public final class TuneEngine {
     public static String preflight(Context ctx, int mode, StringBuilder log) {
         String soc = getProp("ro.soc.model");
         log.append("ro.soc.model=").append(soc).append('\n');
-        if (!"QCS8550".equals(soc)) {
-            return "Este equipo no reporta QCS8550 (reporta: " + soc
-                    + "). ColdTune está hecho para la AYN Portal 2.";
+        if (!tuningSupported()) {
+            return "Tuning is disabled on this chip (" + soc + "). ColdTune tuning "
+                    + "supports QCS8550 (Portal 2) and CQ8725S (Odin 3 Portal, beta). "
+                    + "The panel, fan, LED and RAM tools still work.";
         }
         boolean alive = pServerAlive();
         log.append("PServer vivo=").append(alive).append('\n');
@@ -791,31 +1001,31 @@ public final class TuneEngine {
         log.append("lectura ").append(sn.privileged ? "privilegiada vía PServer" : "directa")
                 .append("; ").append(capsLine(sn.vals)).append('\n');
         boolean restore = mode == MODE_STOCK;
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             String rel = sn.related[i] != null
                     ? sn.related[i].trim().replaceAll("\\s+", " ") : "";
-            log.append(POLICIES[i]).append(" related_cpus=").append(rel).append('\n');
-            if (!RELATED[i].equals(rel) && !restore) {
-                return "El cluster " + CLUSTER_NAMES[i] + " no tiene los núcleos esperados ("
-                        + RELATED[i] + "); reporta: " + rel + ". No aplico nada.";
+            log.append(policies()[i]).append(" related_cpus=").append(rel).append('\n');
+            if (!relatedExpected()[i].equals(rel) && !restore) {
+                return "El cluster " + clusterNames()[i] + " no tiene los núcleos esperados ("
+                        + relatedExpected()[i] + "); reporta: " + rel + ". No aplico nada.";
             }
             if (!restore) {
-                if (!listContains(sn.avail[i], FLOORS[i])) {
-                    return "El piso de " + CLUSTER_NAMES[i] + " no está en sus frecuencias disponibles.";
+                if (!listContains(sn.avail[i], floor(i))) {
+                    return "El piso de " + clusterNames()[i] + " no está en sus frecuencias disponibles.";
                 }
-                if (!listContains(sn.avail[i], MODE_CAPS[mode][i])) {
-                    return "El techo de " + MODE_NAMES[mode] + " para " + CLUSTER_NAMES[i]
+                if (!listContains(sn.avail[i], effectiveModeCaps(mode, loadState(ctx))[i])) {
+                    return "El techo de " + MODE_NAMES[mode] + " para " + clusterNames()[i]
                             + " no está en sus frecuencias disponibles. No aplico nada.";
                 }
             }
             long min = sn.vals[i][0];
             long max = sn.vals[i][1];
             long cpuMax = sn.cpuMax[i];
-            log.append(POLICIES[i]).append(" min=").append(min).append(" max=").append(max)
+            log.append(policies()[i]).append(" min=").append(min).append(" max=").append(max)
                     .append(" cpuinfo_max=").append(cpuMax).append('\n');
             if (!restore && (min <= 0 || max <= 0 || cpuMax <= 0
                     || min > max || max > cpuMax)) {
-                return "Valores actuales raros en " + CLUSTER_NAMES[i] + " (mínimo " + min
+                return "Valores actuales raros en " + clusterNames()[i] + " (mínimo " + min
                         + ", máximo " + max + "). No aplico nada.";
             }
         }
@@ -824,7 +1034,7 @@ public final class TuneEngine {
         if (!restore && (gpuMax <= 0 || !listContains(sn.gpuAvail, gpuMax))) {
             return "La GPU no reporta escalones válidos (máximo actual: " + gpuMax + ").";
         }
-        if (mode < 3 && !listContains(sn.gpuAvail, MODE_GPU[mode])) {
+        if (mode < 3 && !listContains(sn.gpuAvail, effectiveModeGpu(mode, loadState(ctx)))) {
             return "El techo de GPU de " + MODE_NAMES[mode]
                     + " no está en los escalones de la GPU. No aplico nada.";
         }
@@ -835,22 +1045,22 @@ public final class TuneEngine {
      *  Recorded original modes are kept when present (see refresh). */
     public static String captureOriginalsInto(Context ctx, State s, StringBuilder log) {
         Snapshot sn = readSnapshot(ctx);
-        long[] orig = new long[7];
-        int[] omodes = new int[6];
-        for (int i = 0; i < 3; i++) {
+        long[] orig = {1, 1, 1, 1, 1, 1, 1};
+        int[] omodes = {0444, 0444, 0444, 0444, 0444, 0444};
+        for (int i = 0; i < policyCount(); i++) {
             long min = sn.vals[i][0];
             long max = sn.vals[i][1];
             long cpuMax = sn.cpuMax[i];
             if (min <= 0 || max <= 0 || cpuMax <= 0 || min > max || max > cpuMax) {
                 return "No pude capturar los valores originales seguros de "
-                        + CLUSTER_NAMES[i] + ".";
+                        + clusterNames()[i] + ".";
             }
             orig[i * 2] = min;
             orig[i * 2 + 1] = max;
             omodes[i * 2] = s.hasOriginalModes ? s.originalModes[i * 2] : sn.modes[i * 2];
             omodes[i * 2 + 1] = s.hasOriginalModes ? s.originalModes[i * 2 + 1] : sn.modes[i * 2 + 1];
             if (omodes[i * 2] < 0 || omodes[i * 2 + 1] < 0) {
-                return "No pude leer los permisos originales de " + CLUSTER_NAMES[i]
+                return "No pude leer los permisos originales de " + clusterNames()[i]
                         + ". No aplico nada.";
             }
         }
@@ -859,25 +1069,23 @@ public final class TuneEngine {
             return "No pude capturar el máximo original de la GPU.";
         }
         orig[6] = gpuMax;
-        if (orig[5] == STOCK_PRIME_ALT) orig[5] = STOCK_CAPS[2];
+        if (!isOp3() && orig[5] == STOCK_PRIME_ALT) orig[5] = STOCK_CAPS[2];
         System.arraycopy(orig, 0, s.originals, 0, 7);
         System.arraycopy(omodes, 0, s.originalModes, 0, 6);
         s.hasOriginals = true;
         s.hasOriginalModes = true;
         if (log != null) {
-            log.append("originales capturados: policy0 min=").append(orig[0])
-                    .append(" max=").append(orig[1])
-                    .append(" | policy3 min=").append(orig[2])
-                    .append(" max=").append(orig[3])
-                    .append(" | policy7 min=").append(orig[4])
-                    .append(" max=").append(orig[5])
-                    .append(" | GPU max=").append(orig[6]).append('\n');
-            log.append("permisos originales: policy0 min=").append(octal(omodes[0]))
-                    .append(" max=").append(octal(omodes[1]))
-                    .append(" | policy3 min=").append(octal(omodes[2]))
-                    .append(" max=").append(octal(omodes[3]))
-                    .append(" | policy7 min=").append(octal(omodes[4]))
-                    .append(" max=").append(octal(omodes[5])).append('\n');
+            log.append("originales capturados:");
+            for (int i = 0; i < policyCount(); i++)
+                log.append(' ').append(policies()[i]).append(" min=").append(orig[i*2])
+                        .append(" max=").append(orig[i*2+1]).append(" |");
+            log.append(" GPU max=").append(orig[6]).append('\n');
+            log.append("permisos originales:");
+            for (int i = 0; i < policyCount(); i++)
+                log.append(' ').append(policies()[i]).append(" min=")
+                        .append(octal(omodes[i*2])).append(" max=")
+                        .append(octal(omodes[i*2+1])).append(" |");
+            log.append('\n');
         }
         return null;
     }
@@ -922,18 +1130,19 @@ public final class TuneEngine {
         StringBuilder sb = new StringBuilder(scriptHeader(dirPath));
         sb.append("log \"APPLY ").append(MODE_IDS[mode]).append(" start id=$(id)\"\n");
         // Floors first (unpin AYN min=max), then caps, then GPU (no chmod).
-        for (int i = 0; i < 3; i++) {
-            sb.append(cpuWrite(cpuBase, POLICIES[i], "scaling_min_freq", FLOORS[i],
+        for (int i = 0; i < policyCount(); i++) {
+            sb.append(cpuWrite(cpuBase, policies()[i], "scaling_min_freq", floor(i),
                     s.originalModes[i * 2], s.originalModes[i * 2] & ~0222,
-                    "apply-min-" + POLICIES[i]));
+                    "apply-min-" + policies()[i]));
         }
-        for (int i = 0; i < 3; i++) {
-            sb.append(cpuWrite(cpuBase, POLICIES[i], "scaling_max_freq", MODE_CAPS[mode][i],
+        for (int i = 0; i < policyCount(); i++) {
+            sb.append(cpuWrite(cpuBase, policies()[i], "scaling_max_freq",
+                    effectiveModeCaps(mode, s)[i],
                     s.originalModes[i * 2 + 1], s.originalModes[i * 2 + 1] & ~0222,
-                    "apply-max-" + POLICIES[i]));
+                    "apply-max-" + policies()[i]));
         }
         sb.append("write_plain ").append(gpuNode).append(' ')
-                .append(MODE_GPU[mode]).append(" apply-gpu\n");
+                .append(effectiveModeGpu(mode, s)).append(" apply-gpu\n");
         sb.append("log \"APPLY ").append(MODE_IDS[mode]).append(" done\"\n");
         return sb.toString();
     }
@@ -943,15 +1152,15 @@ public final class TuneEngine {
         StringBuilder sb = new StringBuilder(scriptHeader(dirPath));
         sb.append("log \"RESTORE stock start id=$(id)\"\n");
         // Restore order: max first, then min, GPU last; exact original modes.
-        for (int i = 0; i < 3; i++) {
-            sb.append(cpuWrite(cpuBase, POLICIES[i], "scaling_max_freq", s.originals[i * 2 + 1],
+        for (int i = 0; i < policyCount(); i++) {
+            sb.append(cpuWrite(cpuBase, policies()[i], "scaling_max_freq", s.originals[i * 2 + 1],
                     s.originalModes[i * 2 + 1], s.originalModes[i * 2 + 1],
-                    "restore-max-" + POLICIES[i]));
+                    "restore-max-" + policies()[i]));
         }
-        for (int i = 0; i < 3; i++) {
-            sb.append(cpuWrite(cpuBase, POLICIES[i], "scaling_min_freq", s.originals[i * 2],
+        for (int i = 0; i < policyCount(); i++) {
+            sb.append(cpuWrite(cpuBase, policies()[i], "scaling_min_freq", s.originals[i * 2],
                     s.originalModes[i * 2], s.originalModes[i * 2],
-                    "restore-min-" + POLICIES[i]));
+                    "restore-min-" + policies()[i]));
         }
         sb.append("write_plain ").append(gpuNode).append(' ')
                 .append(s.originals[6]).append(" restore-gpu\n");
@@ -1009,29 +1218,29 @@ public final class TuneEngine {
     // ---------- verification ----------
 
     /** "" = mode held exactly (caps exact, min efectivo <= cap, protected, GPU exact). */
-    public static String appliedMismatch(int mode, long[][] vals, int[] modes) {
+    public static String appliedMismatch(int mode, State st, long[][] vals, int[] modes) {
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 3; i++) {
-            if (vals[i][1] != MODE_CAPS[mode][i]) {
-                sb.append(POLICIES[i]).append(" max=").append(vals[i][1])
-                        .append(" (techo esperado ").append(MODE_CAPS[mode][i]).append(") ");
+        for (int i = 0; i < policyCount(); i++) {
+            if (vals[i][1] != effectiveModeCaps(mode, st)[i]) {
+                sb.append(policies()[i]).append(" max=").append(vals[i][1])
+                        .append(" (techo esperado ").append(effectiveModeCaps(mode, st)[i]).append(") ");
             }
-            if (vals[i][0] <= 0 || vals[i][0] > MODE_CAPS[mode][i]) {
-                sb.append(POLICIES[i]).append(" min efectivo=").append(vals[i][0])
-                        .append(" (debe ser <= techo ").append(MODE_CAPS[mode][i]).append(") ");
+            if (vals[i][0] <= 0 || vals[i][0] > effectiveModeCaps(mode, st)[i]) {
+                sb.append(policies()[i]).append(" min efectivo=").append(vals[i][0])
+                        .append(" (debe ser <= techo ").append(effectiveModeCaps(mode, st)[i]).append(") ");
             }
             if (modes[i * 2] < 0 || (modes[i * 2] & 0222) != 0) {
-                sb.append(POLICIES[i]).append(" min sin protección (modo ")
+                sb.append(policies()[i]).append(" min sin protección (modo ")
                         .append(octal(modes[i * 2])).append(") ");
             }
             if (modes[i * 2 + 1] < 0 || (modes[i * 2 + 1] & 0222) != 0) {
-                sb.append(POLICIES[i]).append(" max sin protección (modo ")
+                sb.append(policies()[i]).append(" max sin protección (modo ")
                         .append(octal(modes[i * 2 + 1])).append(") ");
             }
         }
-        if (vals[3][1] != MODE_GPU[mode]) {
+        if (vals[3][1] != effectiveModeGpu(mode, st)) {
             sb.append("GPU max=").append(vals[3][1])
-                    .append(" (esperado ").append(MODE_GPU[mode]).append(") ");
+                    .append(" (esperado ").append(effectiveModeGpu(mode, st)).append(") ");
         }
         return sb.toString().trim();
     }
@@ -1040,13 +1249,13 @@ public final class TuneEngine {
     public static String restoreMismatch(State s, long[][] vals, int[] modes) {
         if (!s.hasOriginals) return "sin originales capturados";
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             if (vals[i][0] != s.originals[i * 2]) {
-                sb.append(POLICIES[i]).append(" min=").append(vals[i][0])
+                sb.append(policies()[i]).append(" min=").append(vals[i][0])
                         .append(" (original ").append(s.originals[i * 2]).append(") ");
             }
             if (vals[i][1] != s.originals[i * 2 + 1]) {
-                sb.append(POLICIES[i]).append(" max=").append(vals[i][1])
+                sb.append(policies()[i]).append(" max=").append(vals[i][1])
                         .append(" (original ").append(s.originals[i * 2 + 1]).append(") ");
             }
         }
@@ -1055,11 +1264,10 @@ public final class TuneEngine {
                     .append(" (original ").append(s.originals[6]).append(") ");
         }
         if (s.hasOriginalModes) {
-            String[] names = {"policy0 min", "policy0 max", "policy3 min",
-                    "policy3 max", "policy7 min", "policy7 max"};
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < policyCount() * 2; i++) {
                 if (modes[i] != s.originalModes[i]) {
-                    sb.append(names[i]).append(" modo=").append(octal(modes[i]))
+                    sb.append(policies()[i / 2]).append(i % 2 == 0 ? " min" : " max")
+                            .append(" modo=").append(octal(modes[i]))
                             .append(" (original ").append(octal(s.originalModes[i])).append(") ");
                 }
             }
@@ -1069,8 +1277,8 @@ public final class TuneEngine {
 
     private static String sampleLine(String tag, long[][] vals, int[] modes) {
         StringBuilder line = new StringBuilder(tag);
-        for (int i = 0; i < 3; i++) {
-            line.append(" | ").append(POLICIES[i])
+        for (int i = 0; i < policyCount(); i++) {
+            line.append(" | ").append(policies()[i])
                     .append(" min=").append(vals[i][0])
                     .append(" cur=").append(vals[i][2])
                     .append(" max=").append(vals[i][1])
@@ -1277,7 +1485,7 @@ public final class TuneEngine {
         sink.log("Scripts escritos en " + dir.getAbsolutePath() + " (apply.sh, restore.sh)");
         transactPServer("sh " + dir.getAbsolutePath() + "/apply.sh", sink);
         PollResult pr = pollVerify(ctx, 2500,
-                x -> appliedMismatch(mode, x.vals, x.modes));
+                x -> appliedMismatch(mode, s, x.vals, x.modes));
         sink.log(sampleLine("muestra verificada en " + pr.elapsedMs + " ms",
                 pr.sn.vals, pr.sn.modes));
         String mismatch = pr.mismatch;
@@ -1285,7 +1493,7 @@ public final class TuneEngine {
             s.activeModeId = MODE_IDS[mode];
             persistState(ctx, s);
             sink.log("VEREDICTO: " + MODE_NAMES[mode] + " aplicado y verificado.");
-            scheduleRepinCheck(ctx, generation, MODE_CAPS[mode], MODE_GPU[mode],
+            scheduleRepinCheck(ctx, generation, effectiveModeCaps(mode, s), effectiveModeGpu(mode, s),
                     MODE_IDS[mode], MODE_IDS[mode], sink);
             return new Result(true, MODE_NAMES[mode] + " activo y verificado. "
                     + "Se queda así hasta que restaures Stock o reinicies la consola.");
@@ -1315,11 +1523,11 @@ public final class TuneEngine {
 
     /** Auto ladder caps are sane: at/below Stock, at/above floors, GPU <= 680. */
     private static boolean autoCapsSane(long[][] vals) {
-        for (int i = 0; i < 3; i++) {
-            if (vals[i][1] < FLOORS[i] || vals[i][1] > STOCK_CAPS[i]) return false;
+        for (int i = 0; i < policyCount(); i++) {
+            if (vals[i][1] < floor(i) || vals[i][1] > stockCaps()[i]) return false;
             if (vals[i][0] > vals[i][1]) return false;
         }
-        return vals[3][1] > 0 && vals[3][1] <= STOCK_GPU;
+        return vals[3][1] > 0 && vals[3][1] <= stockGpu();
     }
 
     public static String buildApplyCapsScript(String dirPath, String cpuBase,
@@ -1327,15 +1535,15 @@ public final class TuneEngine {
                                               long gpu, String label, State s) {
         StringBuilder sb = new StringBuilder(scriptHeader(dirPath));
         sb.append("log \"APPLY ").append(label).append(" start id=$(id)\"\n");
-        for (int i = 0; i < 3; i++) {
-            sb.append(cpuWrite(cpuBase, POLICIES[i], "scaling_min_freq", FLOORS[i],
+        for (int i = 0; i < policyCount(); i++) {
+            sb.append(cpuWrite(cpuBase, policies()[i], "scaling_min_freq", floor(i),
                     s.originalModes[i * 2], s.originalModes[i * 2] & ~0222,
-                    "apply-min-" + POLICIES[i]));
+                    "apply-min-" + policies()[i]));
         }
-        for (int i = 0; i < 3; i++) {
-            sb.append(cpuWrite(cpuBase, POLICIES[i], "scaling_max_freq", caps[i],
+        for (int i = 0; i < policyCount(); i++) {
+            sb.append(cpuWrite(cpuBase, policies()[i], "scaling_max_freq", caps[i],
                     s.originalModes[i * 2 + 1], s.originalModes[i * 2 + 1] & ~0222,
-                    "apply-max-" + POLICIES[i]));
+                    "apply-max-" + policies()[i]));
         }
         sb.append("write_plain ").append(gpuNode).append(' ')
                 .append(gpu).append(" apply-gpu\n");
@@ -1346,14 +1554,14 @@ public final class TuneEngine {
     private static String capsMismatch(long[] caps, long gpu,
                                        long[][] vals, int[] modes) {
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 3; i++) {
-            if (vals[i][1] != caps[i]) sb.append(POLICIES[i]).append(" max=")
+        for (int i = 0; i < policyCount(); i++) {
+            if (vals[i][1] != caps[i]) sb.append(policies()[i]).append(" max=")
                     .append(vals[i][1]).append(" (expected ").append(caps[i]).append(") ");
-            if (vals[i][0] <= 0 || vals[i][0] > caps[i]) sb.append(POLICIES[i])
+            if (vals[i][0] <= 0 || vals[i][0] > caps[i]) sb.append(policies()[i])
                     .append(" min=").append(vals[i][0]).append(" ");
             if (modes[i * 2] < 0 || (modes[i * 2] & 0222) != 0
                     || modes[i * 2 + 1] < 0 || (modes[i * 2 + 1] & 0222) != 0)
-                sb.append(POLICIES[i]).append(" unprotected ");
+                sb.append(policies()[i]).append(" unprotected ");
         }
         if (vals[3][1] != gpu) sb.append("GPU max=").append(vals[3][1])
                 .append(" (expected ").append(gpu).append(") ");
@@ -1386,11 +1594,11 @@ public final class TuneEngine {
                                             String label, long generation,
                                             LogSink sink) {
         {
-            for (int i = 0; i < 3; i++) {
-                if (caps[i] < FLOORS[i] || caps[i] > STOCK_CAPS[i])
+            for (int i = 0; i < policyCount(); i++) {
+                if (caps[i] < floor(i) || caps[i] > stockCaps()[i])
                     return new Result(false, "Auto step refused: cap out of safe range.");
             }
-            if (gpu <= 0 || gpu > STOCK_GPU)
+            if (gpu <= 0 || gpu > stockGpu())
                 return new Result(false, "Auto step refused: GPU above 680 MHz.");
             State s = loadState(ctx);
             Detection d = detect(ctx, s);
@@ -1443,7 +1651,7 @@ public final class TuneEngine {
                                         StringBuilder log) {
         String soc = getProp("ro.soc.model");
         log.append("ro.soc.model=").append(soc).append('\n');
-        if (!"QCS8550".equals(soc)) return "Not a QCS8550 device (" + soc + ").";
+        if (!tuningSupported()) return "Tuning disabled on this chip (" + soc + "). Panel, fan, LED and RAM still work.";
         boolean alive = pServerAlive();
         log.append("PServer vivo=").append(alive).append('\n');
         if (!alive) return "PServer unavailable.";
@@ -1452,19 +1660,19 @@ public final class TuneEngine {
         if (batt >= 0 && batt < 15) return "Battery too low (" + batt + "%).";
         Snapshot sn = readSnapshot(ctx);
         log.append(capsLine(sn.vals)).append('\n');
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < policyCount(); i++) {
             String rel = sn.related[i] != null
                     ? sn.related[i].trim().replaceAll("\\s+", " ") : "";
-            if (!RELATED[i].equals(rel))
-                return "Unexpected cores in " + CLUSTER_NAMES[i] + ": " + rel;
-            if (!listContains(sn.avail[i], FLOORS[i]))
-                return "Floor missing for " + CLUSTER_NAMES[i] + ".";
+            if (!relatedExpected()[i].equals(rel))
+                return "Unexpected cores in " + clusterNames()[i] + ": " + rel;
+            if (!listContains(sn.avail[i], floor(i)))
+                return "Floor missing for " + clusterNames()[i] + ".";
             if (!listContains(sn.avail[i], caps[i]))
                 return "Auto cap " + caps[i] + " is not an available frequency for "
-                        + CLUSTER_NAMES[i] + ". Nothing applied.";
+                        + clusterNames()[i] + ". Nothing applied.";
             long min = sn.vals[i][0], max = sn.vals[i][1];
             if (min <= 0 || max <= 0 || min > max)
-                return "Unexpected current values in " + CLUSTER_NAMES[i] + ".";
+                return "Unexpected current values in " + clusterNames()[i] + ".";
         }
         if (!listContains(sn.gpuAvail, gpu))
             return "Auto GPU " + gpu + " is not a GPU step. Nothing applied.";
@@ -1486,10 +1694,17 @@ public final class TuneEngine {
     private static Result restoreStockInternal(Context ctx, LogSink sink) {
         State s = loadState(ctx);
         if (!s.hasOriginals || !s.hasOriginalModes) {
+            Detection d = detect(ctx, s);
+            s = loadState(ctx);
+            if (d.kind == Detected.STOCK && s.hasOriginals && s.hasOriginalModes) {
+                sink.log("Stock baseline captured from current OP3 limits; "
+                        + "restore is a verified no-op to that baseline.");
+            } else {
             String msg = "No hay originales registrados para restaurar. Reinicia la consola "
                     + "para volver a Stock y abre ColdTune de nuevo.";
             sink.log("Restaurar rechazado: " + msg);
             return new Result(false, msg);
+            }
         }
         StringBuilder log = new StringBuilder();
         String refusal = preflight(ctx, MODE_STOCK, log);
@@ -1507,8 +1722,9 @@ public final class TuneEngine {
         }
         transactPServer("sh " + dir.getAbsolutePath() + "/restore.sh", sink);
         // Poll until exact; 5 s ceiling only spent if restore is slow.
+        final State restoreState = s;
         PollResult pr = pollVerify(ctx, 5000,
-                x -> restoreMismatch(s, x.vals, x.modes));
+                x -> restoreMismatch(restoreState, x.vals, x.modes));
         sink.log(sampleLine("muestra Stock verificada en " + pr.elapsedMs
                 + " ms", pr.sn.vals, pr.sn.modes));
         String rm = pr.mismatch;
@@ -1545,11 +1761,20 @@ public final class TuneEngine {
                 .append(d.detail.isEmpty() ? "" : " — " + d.detail).append('\n');
         sb.append("Modo activo persistido: ")
                 .append(s.activeModeId.isEmpty() ? "(ninguno)" : s.activeModeId).append('\n');
-        sb.append("Originales registrados: ").append(s.hasOriginals
-                ? Arrays.toString(s.originals) : "no").append('\n');
+        sb.append("Policies discovered: ")
+                .append(Arrays.toString(discoveredPolicies())).append('\n');
+        sb.append("Originales registrados: ");
+        if (s.hasOriginals) {
+            for (int i = 0; i < policyCount(); i++)
+                sb.append(policies()[i]).append('=').append(s.originals[i*2])
+                        .append('/').append(s.originals[i*2+1]).append(' ');
+            sb.append("GPU=").append(s.originals[6]);
+        } else sb.append("no");
+        sb.append('\n');
         sb.append("Permisos originales: ");
         if (s.hasOriginalModes) {
-            for (int i = 0; i < 6; i++) sb.append(octal(s.originalModes[i])).append(' ');
+            for (int i = 0; i < policyCount() * 2; i++)
+                sb.append(octal(s.originalModes[i])).append(' ');
         } else sb.append("no");
         sb.append('\n');
 
@@ -1559,20 +1784,24 @@ public final class TuneEngine {
         sb.append("Lectura de límites: ")
                 .append(sn.privileged ? "privilegiada vía PServer" : "directa").append('\n');
         sb.append("\n-- Límites actuales --\n");
-        for (int i = 0; i < 3; i++) {
-            String base = CPUFREQ_DIR + "/" + POLICIES[i];
-            sb.append(POLICIES[i]).append(" (").append(CLUSTER_NAMES[i]).append(")")
-                    .append(" related=").append(readFile(base + "/related_cpus").display())
+        for (int i = 0; i < policyCount(); i++) {
+            String base = CPUFREQ_DIR + "/" + policies()[i];
+            sb.append(policies()[i]).append(" (").append(clusterNames()[i]).append(")")
+                    .append(" related=").append(sn.related[i] != null ? sn.related[i]
+                        : readFile(base + "/related_cpus").display())
                     .append(" min=").append(vals[i][0])
                     .append(" cur=").append(vals[i][2])
                     .append(" max=").append(vals[i][1])
                     .append(" modos=").append(octal(modes[i * 2]))
                     .append('/').append(octal(modes[i * 2 + 1]))
-                    .append(" governor=").append(readFile(base + "/scaling_governor").display())
+                    .append(" governor=").append(sn.governors[i] != null ? sn.governors[i]
+                        : readFile(base + "/scaling_governor").display())
+                    .append(" avail=").append(sn.avail[i] != null ? sn.avail[i] : "unreadable")
                     .append('\n');
         }
         sb.append("GPU clk=").append(vals[3][0]).append(" max=").append(vals[3][1])
-                .append(" pasos=").append(readFile(KGSL_DIR + "/gpu_available_frequencies").display())
+                .append(" pasos=").append(sn.gpuAvail != null ? sn.gpuAvail
+                        : readFile(KGSL_DIR + "/gpu_available_frequencies").display())
                 .append('\n');
 
         sb.append("\n-- Batería --\n");

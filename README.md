@@ -12,6 +12,11 @@ controlled steps so games can run cooler and quieter — without root.
 One tap applies a mode, Stock restores your original limits exactly, and
 every apply is verified by reading the values back from the device.
 
+> **Beta note (v1.1.1-beta-op3-fix):** Odin 3 Portal (CQ8725S) support is
+> experimental and unconfirmed on real hardware until a tester verifies it.
+> Portal 2 (QCS8550) values are unchanged. On unknown chips, tuning modes
+> are disabled; the panel, fan, LED and RAM tools still work.
+
 ## Screenshots
 
 | Main screen | M1/M2 quick panel |

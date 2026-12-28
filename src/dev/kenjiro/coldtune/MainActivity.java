@@ -896,7 +896,9 @@ public class MainActivity extends Activity {
         titleRow.addView(liveRow);
         card.addView(titleRow);
 
-        String[] barLabels = {"Efficiency", "Performance", "Prime", "GPU"};
+        String[] clusters = TuneEngine.clusterNames();
+        String[] barLabels = new String[]{"", "", "", "GPU"};
+        for (int i = 0; i < Math.min(3, clusters.length); i++) barLabels[i] = clusters[i];
         for (int i = 0; i < 4; i++) {
             BarRow row = new BarRow();
             row.policyIndex = i;
@@ -919,6 +921,7 @@ public class MainActivity extends Activity {
             line.addView(row.value, new LinearLayout.LayoutParams(dp(126),
                     ViewGroup.LayoutParams.WRAP_CONTENT));
             row.line = line;
+            if (i < 3 && i >= TuneEngine.policyCount()) line.setVisibility(View.GONE);
             card.addView(line, lineLp);
             barRows[i] = row;
         }
@@ -1747,7 +1750,7 @@ public class MainActivity extends Activity {
         content.addView(seguridad, segLp);
 
         content.addView(settingsRow("About ColdTune",
-                "Version 1.0.0 · Created by Kenny-PR", chevronIcon(),
+                "Version 1.1.1-beta-op3-fix · Created by Kenny-PR", chevronIcon(),
                 () -> togglePanel(aboutSheet, gearBtn)));
 
         settingsCloseBtn = new Button(this);
@@ -1902,7 +1905,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.0 · AYN Portal 2", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.1.1-beta-op3-fix · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -1977,9 +1980,9 @@ public class MainActivity extends Activity {
                 Theme.withAlpha(Theme.accent(), 26), Theme.withAlpha(Theme.accent2(), 18)));
         safety.addView(new Icons.IconView(this, Icons.SHIELD, Theme.accent()),
                 new LinearLayout.LayoutParams(dp(26), dp(26)));
-        TextView safetyText = multiText("Safe by design: manual modes only lower limits; "
-                + "Auto never goes above stock. No overclocking or voltages, and Stock "
-                + "restores the originals. Not affiliated with AYN.", 12.5f, Theme.muted(), false, 2);
+        TextView safetyText = multiText("Beta: Odin 3 Portal (CQ8725S) support is experimental "
+                + "and unconfirmed on real hardware. Manual modes only lower limits; "
+                + "Auto never goes above stock. Not affiliated with AYN.", 12.5f, Theme.muted(), false, 2);
         LinearLayout.LayoutParams safetyTextLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         safetyTextLp.leftMargin = dp(12);
@@ -2197,7 +2200,11 @@ public class MainActivity extends Activity {
         applyBtn.setText(selectedMode == TuneEngine.MODE_STOCK
                 ? "Restore Stock" : "Apply " + ModeController.modeName(selectedMode));
         applyBtn.setEnabled(!busy && !sameAsActive
+                && TuneEngine.tuningSupported()
                 && !TuneEngine.APPLY_IN_PROGRESS.get());
+        if (!TuneEngine.tuningSupported()) {
+            applyBtn.setText("Tuning disabled on this chip");
+        }
         applyBtn.setBackground(glass(28, Color.argb(90, 255, 255, 255), 1f,
                 applyBtn.isEnabled() ? Theme.accent() : Theme.blend(Theme.card(), Theme.muted(), 0.35f),
                 applyBtn.isEnabled() ? Theme.accent2() : Theme.blend(Theme.bgBottom(), Theme.muted(), 0.30f)));
@@ -2341,7 +2348,7 @@ public class MainActivity extends Activity {
         TuneEngine.Snapshot sn = TuneEngine.readSnapshot(this);
         long[][] vals = sn.vals;
         for (BarRow row : barRows) {
-            if (row.policyIndex < 3) {
+            if (row.policyIndex < TuneEngine.policyCount()) {
                 int i = row.policyIndex;
                 long stockMax = TuneEngine.maxOfList(sn.avail[i]);
                 if (sn.cpuMax[i] > stockMax) stockMax = sn.cpuMax[i];
@@ -2356,7 +2363,7 @@ public class MainActivity extends Activity {
                     row.value.setText(String.format(Locale.US, "%.2f / %.2f GHz",
                             cur / 1_000_000.0, cap / 1_000_000.0));
                 }
-            } else {
+            } else if (row.policyIndex == 3) {
                 long stockMax = TuneEngine.maxOfList(sn.gpuAvail);
                 long clk = vals[3][0];
                 long cap = vals[3][1];

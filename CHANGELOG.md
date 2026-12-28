@@ -4,6 +4,24 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.1.1-beta-op3-fix
+
+- OP3 beta fix from first tester report: dynamic cpufreq policy discovery
+  (policy0+policy6), current OP3 limits captured as the Stock restore
+  baseline instead of UNKNOWN/no-originals lockout, modes and Auto only
+  lower from that baseline, and report/live bars list actual policies.
+
+## Changelog — v1.1.1-beta-op3-fix (experimental, not released)
+
+- Odin 3 Portal (CQ8725S) beta: chip detection by `ro.soc.model`, 2-cluster
+  Cold/Balanced/Performance caps from ClusterTune's bundled CQ8725S profiles
+  (MIT, credited), GPU/Auto steps snapped to the device's own live frequency
+  tables, never above stock, verified by readback, Stock restores captured
+  originals. Unconfirmed on real OP3 hardware.
+- Unknown chips: tuning modes disabled with a clear message; panel, fan, LED
+  and RAM tools still work.
+- Portal 2 (QCS8550) modes and Auto ladder unchanged.
+
 ## Changelog — v1.0.0 (first public release, 2026-12-28)
 
 ### Modes that fit how you play

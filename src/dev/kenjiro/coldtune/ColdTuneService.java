@@ -303,13 +303,15 @@ public class ColdTuneService extends Service {
                     + "Restore Stock stops Auto.";
             if (guard) body += " " + CacheGuard.statusShort() + ".";
         } else if (modeActive) {
-            body = String.format(Locale.US,
-                    "Caps %.2f / %.2f / %.2f GHz · GPU %d MHz. "
-                            + "Stays until Stock or restart.",
-                    TuneEngine.MODE_CAPS[mode][0] / 1_000_000.0,
-                    TuneEngine.MODE_CAPS[mode][1] / 1_000_000.0,
-                    TuneEngine.MODE_CAPS[mode][2] / 1_000_000.0,
-                    TuneEngine.MODE_GPU[mode] / 1_000_000);
+            long[] mc = TuneEngine.modeCaps(mode);
+            StringBuilder capLine = new StringBuilder();
+            for (int i = 0; i < mc.length; i++) {
+                if (i > 0) capLine.append(" / ");
+                capLine.append(String.format(Locale.US, "%.2f", mc[i] / 1_000_000.0));
+            }
+            body = "Caps " + capLine + " GHz · GPU "
+                    + TuneEngine.modeGpu(mode) / 1_000_000
+                    + " MHz. Stays until Stock or restart.";
             if (guard) body += " " + CacheGuard.statusShort() + ".";
         } else {
             body = CacheGuard.sessionDrops > 0

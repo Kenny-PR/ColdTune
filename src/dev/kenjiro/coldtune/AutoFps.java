@@ -370,14 +370,18 @@ public final class AutoFps {
                                                TuneEngine.LogSink sink,
                                                String why) {
         String label = "auto-step-" + (step + 1);
-        TuneEngine.Result r = TuneEngine.applyCaps(ctx, LADDER_CAPS[step],
-                LADDER_GPU[step], label, sink);
+        long[] caps = TuneEngine.autoCaps(ctx, step);
+        long gpu = TuneEngine.autoGpu(ctx, step);
+        TuneEngine.Result r = TuneEngine.applyCaps(ctx, caps, gpu, label, sink);
+        StringBuilder capLine = new StringBuilder();
+        for (int i = 0; i < caps.length; i++) {
+            if (i > 0) capLine.append('/');
+            capLine.append(caps[i] / 1000);
+        }
         sink.log("Auto FPS apply " + label + " (" + why + "): "
                 + (r.success ? "verified" : "FAILED - " + r.message)
-                + " · caps " + LADDER_CAPS[step][0] / 1000 + "/"
-                + LADDER_CAPS[step][1] / 1000 + "/"
-                + LADDER_CAPS[step][2] / 1000 + " MHz · GPU "
-                + LADDER_GPU[step] / 1000000 + " MHz.");
+                + " · caps " + capLine + " MHz · GPU "
+                + gpu / 1000000 + " MHz.");
         return r;
     }
 
