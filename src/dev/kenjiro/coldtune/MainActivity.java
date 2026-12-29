@@ -142,6 +142,10 @@ public class MainActivity extends Activity {
     private final LinearLayout[] settingsGroupCards = new LinearLayout[5];
     private final TextView[] settingsGroupSummaries = new TextView[5];
     private final View[] settingsGroupFirstRow = new View[7];
+    // Remembered ring/A selection per Settings page (index group+1):
+    // Back and child-sheet return land here directly, never via the
+    // page default/first item (Kenjiro code81 ring flash).
+    private final View[] settingsPageSelection = new View[7];
     private TextView settingsBreadcrumb;
     private TextView settingsHint;
     private TextView themeRowValue;
@@ -174,10 +178,27 @@ public class MainActivity extends Activity {
     private boolean sheetOpen;
     private boolean sheetAnimating;
     private boolean sheetSwitchPending; // close->open: main stays blocked
+    // Transition tokens: every sheet/page/setup/main transition bumps
+    // its generation; stale animator/postDelayed callbacks from a
+    // superseded transition must never re-show a ring (code82 About
+    // float: ring resurfaced mid-morph, then glided to the button).
+    private int sheetTransitionGen;
+    private int settingsPageGen;
+    private int setupTransitionGen;
+    private int setupSelectionGen;
+    private boolean setupRingHeld;
+    private boolean entranceAnimating;
     private final StickDirection stickDirection = new StickDirection();
     private long sheetAnimStartMs;
     private long settingsPageAnimStartMs;
-    private View lastSheetFocusView;
+    // Single source of truth per layer: ring, stick/D-pad, touch and
+    // A all read/write these. Android focus is best-effort only --
+    // requestFocus() can silently fail (touch mode, page stack),
+    // which left A activating the default/first item while the ring
+    // sat elsewhere (Kenjiro, beta3 code80).
+    private View selectedSheetView;
+    private View selectedSetupView;
+    private View selectedMainView;
     private final List<String> inputLog = new ArrayList<>();
     private long lastInputLogMs;
     private String lastInputLogKey = "";
@@ -291,7 +312,8 @@ public class MainActivity extends Activity {
     }
 
     private void realignActiveRing() {
-        if (sheetAnimating) return;
+        if (sheetAnimating || settingsPageAnimating || entranceAnimating
+                || (setupVisible && setupRingHeld)) return;
         FocusRingView ring = activeRing();
         if (ring != null) ring.realign();
     }
@@ -313,7 +335,7 @@ public class MainActivity extends Activity {
         if (activeSheet == aboutSheet) return aboutCloseBtn;
         if (activeSheet == updateSheet) return updateActionBtn;
         if (activeSheet == shieldSheet) return shieldCancelBtn;
-        if (activeSheet == settingsSheet) return settingsPageDefaultFocus();
+        if (activeSheet == settingsSheet) return settingsLandingFocus(settingsGroup);
         return settingsCloseBtn;
     }
 
@@ -343,11 +365,11 @@ public class MainActivity extends Activity {
         if (activeSheet == null) return "blocked-no-active-sheet";
         List<View> chain = sheetFocusChain();
         if (chain.isEmpty()) return "blocked-chain-empty";
-        View current = getCurrentFocus();
+        View current = selectedSheetView;
         int idx = chain.indexOf(current);
-        if (idx < 0 && lastSheetFocusView != null) {
-            idx = chain.indexOf(lastSheetFocusView);
-            if (idx >= 0) current = lastSheetFocusView;
+        if (idx < 0) {
+            current = getCurrentFocus();
+            idx = chain.indexOf(current);
         }
         if (idx < 0) {
             View def = sheetDefaultFocus();
@@ -370,17 +392,78 @@ public class MainActivity extends Activity {
                 + viewLabel(chain.get(next)) + " chain=" + chain.size();
     }
 
+    /** Which Settings page contains v, or -2 (close btn / other sheet). */
+    private int settingsPageIndexOf(View v) {
+        if (v == null) return -2;
+        View cur = v;
+        while (cur != null) {
+            for (int i = 0; i < settingsPages.length; i++) {
+                if (cur == settingsPages[i]) return i;
+            }
+            android.view.ViewParent parent = cur.getParent();
+            cur = parent instanceof View ? (View) parent : null;
+        }
+        return -2;
+    }
+
+    private void rememberSettingsSelection(View target) {
+        int idx = settingsPageIndexOf(target);
+        if (idx >= 0) settingsPageSelection[idx] = target;
+    }
+
+    /** Landing selection for a Settings page: remembered item first,
+     *  page default only when nothing was ever selected there. */
+    private View settingsLandingFocus(int group) {
+        int idx = group + 1;
+        if (idx >= 0 && idx < settingsPageSelection.length) {
+            View remembered = settingsPageSelection[idx];
+            if (remembered != null
+                    && settingsPageIndexOf(remembered) == idx) {
+                return remembered;
+            }
+        }
+        int saved = settingsGroup;
+        settingsGroup = group;
+        View def = settingsPageDefaultFocus();
+        settingsGroup = saved;
+        return def;
+    }
+
     /** Focus + move the ring explicitly, even if Android thinks the
      *  view already had focus and fires no focus-change callback. */
     private void focusSheetView(View target) {
         if (target == null) return;
-        lastSheetFocusView = target;
-        target.requestFocus();
+        selectedSheetView = target;
+        rememberSettingsSelection(target);
+        target.requestFocus(); // best-effort; selection above is truth
         if (sheetRing != null) {
             sheetRing.bringToFront();
             Object tag = target.getTag();
             float radius = tag instanceof Float ? (Float) tag : 14f;
             sheetRing.moveTo(target, radius);
+        }
+    }
+
+    /** A activates exactly the ring-selected sheet item. */
+    private void activateSheetSelected() {
+        List<View> chain = sheetFocusChain();
+        View selected = selectedSheetView;
+        int selIdx = chain.indexOf(selected);
+        View target = selIdx >= 0 ? selected : sheetDefaultFocus();
+        int actIdx = chain.indexOf(target);
+        View androidFocus = getCurrentFocus();
+        recordInput("type=activate page=" + inputPageLabel()
+                + " selected=" + viewLabel(selected)
+                + " selectedIndex=" + selIdx
+                + " activated=" + viewLabel(target)
+                + " activatedIndex=" + actIdx
+                + " androidFocus=" + viewLabel(androidFocus)
+                + " focusMismatch=" + (androidFocus != selected)
+                + " mismatch=" + (target != selected)
+                + " chain=" + chain.size());
+        if (target != null) {
+            focusSheetView(target);
+            if (target.isClickable()) target.performClick();
         }
     }
 
@@ -516,11 +599,15 @@ public class MainActivity extends Activity {
         v.setOnTouchListener((view, ev) -> {
             if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN) {
                 if (isInSetup(view)) {
+                    selectedSetupView = view;
                     view.requestFocus();
-                    if (setupRing != null) setupRing.moveTo(view, cornerRadiusDp);
+                    if (!setupRingHeld && setupRing != null)
+                        setupRing.moveTo(view, cornerRadiusDp);
                 } else if (isInSheet(view)) {
                     focusSheetView(view);
-                } else if (!setupVisible && !sheetOpen && !sheetAnimating) {
+                } else if (!setupVisible && !sheetOpen && !sheetAnimating
+                        && !sheetSwitchPending && !entranceAnimating) {
+                    selectedMainView = view;
                     view.requestFocus();
                     if (focusRing != null) focusRing.moveTo(view, cornerRadiusDp);
                 }
@@ -535,17 +622,35 @@ public class MainActivity extends Activity {
             // over) setup or any sheet (Kenjiro's Portal photos), and
             // main D-pad focus is ignored while a sheet is open.
             if (isInSetup(view)) {
-                if (setupVisible && setupRing != null) {
-                    setupRing.moveTo(view, cornerRadiusDp);
+                // During the setup cascade the ring is held invisible;
+                // focus events must not adopt/show it mid-translation.
+                if (setupVisible && !setupRingHeld) {
+                    selectedSetupView = view;
+                    if (setupRing != null)
+                        setupRing.moveTo(view, cornerRadiusDp);
                 }
             } else if (isInSheet(view)) {
-                lastSheetFocusView = view;
-                if ((sheetOpen || sheetAnimating) && sheetRing != null) {
-                    sheetRing.moveTo(view, cornerRadiusDp);
+                // Only adopt Android focus when it is in the visible
+                // chain AND no sheet/page transition is running.
+                // Code82 missed About here: this listener checked
+                // settingsPageAnimating but NOT sheetAnimating, so a
+                // focus event during the 620 ms sheet morph re-showed
+                // the ring with unscaled bounds (panel still scaling,
+                // children still staggering) -- floating in the air,
+                // below the button -- and the landing moveTo then
+                // glided from that wrong rect. Hidden-page events
+                // likewise must not steal selection (code81 flash).
+                if (sheetOpen && !sheetAnimating && !settingsPageAnimating
+                        && sheetFocusChain().contains(view)) {
+                    selectedSheetView = view;
+                    rememberSettingsSelection(view);
+                    if (sheetRing != null)
+                        sheetRing.moveTo(view, cornerRadiusDp);
                 }
             } else if (!setupVisible && !sheetOpen && !sheetAnimating
-                    && focusRing != null) {
-                focusRing.moveTo(view, cornerRadiusDp);
+                    && !sheetSwitchPending && !entranceAnimating) {
+                selectedMainView = view;
+                if (focusRing != null) focusRing.moveTo(view, cornerRadiusDp);
             }
         });
     }
@@ -599,6 +704,8 @@ public class MainActivity extends Activity {
         private boolean hasRect;
         private View target;
         private ValueAnimator moveAnim;
+        private int generation;
+        private boolean held;
         private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -615,7 +722,8 @@ public class MainActivity extends Activity {
             // Ring Z now sits far above every sheet/panel.
             setElevation(dpf(64));
             setTranslationZ(dpf(64));
-            setAlpha(1f);
+            setAlpha(0f);
+            setVisibility(View.GONE);
             glow.setStyle(Paint.Style.STROKE);
             glow.setColor(Theme.withAlpha(Theme.accent(), 110));
             stroke.setStyle(Paint.Style.STROKE);
@@ -631,28 +739,61 @@ public class MainActivity extends Activity {
                     + " visible=" + (getVisibility() == View.VISIBLE)
                     + " alpha=" + String.format(Locale.US, "%.2f", getAlpha())
                     + " z=" + Math.round(getElevation() + getTranslationZ())
-                    + " hasRect=" + hasRect;
+                    + " hasRect=" + hasRect
+                    + " held=" + held + " gen=" + generation;
         }
 
-        /** Forget previous bounds: next moveTo snaps, never glides across screens. */
-        void reset() {
-            if (moveAnim != null) moveAnim.cancel();
-            moveAnim = null;
+        /**
+         * Hold invisible for a whole transition: alpha 0 + GONE,
+         * target/bounds forgotten, generation bumped BEFORE cancelling
+         * the glide so its cancel/end snap callback is stale and
+         * cannot resurrect the ring. Next allowed moveTo snaps.
+         */
+        void hold() {
+            generation++;
+            held = true;
             target = null;
             hasRect = false;
-            setVisibility(View.INVISIBLE);
+            setAlpha(0f);
+            setVisibility(View.GONE);
+            if (moveAnim != null) {
+                ValueAnimator a = moveAnim;
+                moveAnim = null;
+                a.cancel();
+            }
+            invalidate();
+        }
+
+        void reset() { hold(); }
+
+        /** True while this ring's layer is mid-transition. */
+        private boolean transitionRunning() {
+            if (this == sheetRing)
+                return sheetAnimating || settingsPageAnimating;
+            if (this == setupRing)
+                return !setupVisible || setupRingHeld;
+            return setupVisible || sheetOpen || sheetAnimating
+                    || sheetSwitchPending || entranceAnimating;
         }
 
         void moveTo(View view, float cornerRadiusDp) {
+            if (view == null || transitionRunning()) return;
+            held = false;
+            final int gen = ++generation;
             target = view;
-            setAlpha(1f);
             bringToFront();
             view.post(() -> {
-                if (target != view || !view.isShown()) return;
+                if (gen != generation || held || target != view
+                        || transitionRunning() || !view.isShown()) return;
                 if (view.getWidth() <= 0 || view.getHeight() <= 0) {
                     // Not laid out yet: retry next frame instead of
-                    // latching onto wrong (stretched) bounds.
-                    view.post(() -> { if (target == view) moveTo(view, cornerRadiusDp); });
+                    // latching onto wrong (stretched) bounds. Same
+                    // generation: a hold/new move makes this stale.
+                    view.post(() -> {
+                        if (gen == generation && !held && target == view
+                                && !transitionRunning())
+                            moveTo(view, cornerRadiusDp);
+                    });
                     return;
                 }
                 RectF dest = boundsInRoot(view);
@@ -661,15 +802,26 @@ public class MainActivity extends Activity {
                 dest.inset(-inset, -inset);
                 destRadius += inset;
                 if (!hasRect || reducedMotion) {
-                    if (moveAnim != null) moveAnim.cancel();
+                    if (moveAnim != null) {
+                        ValueAnimator old = moveAnim;
+                        moveAnim = null;
+                        old.cancel();
+                    }
+                    if (gen != generation || held) return;
                     rect.set(dest);
                     radius = destRadius;
                     hasRect = true;
+                    setAlpha(1f);
                     setVisibility(View.VISIBLE);
                     invalidate();
                     return;
                 }
-                if (moveAnim != null) moveAnim.cancel(); // retarget from current rect
+                if (moveAnim != null) { // retarget from current rect
+                    ValueAnimator old = moveAnim;
+                    moveAnim = null;
+                    old.cancel();
+                }
+                if (gen != generation || held || transitionRunning()) return;
                 final RectF from = new RectF(rect);
                 final float fromRadius = radius;
                 final float toRadius = destRadius;
@@ -688,16 +840,22 @@ public class MainActivity extends Activity {
                 // snap exactly onto the target so the ring can never be
                 // left frozen mid-glide as a stretched pill.
                 moveAnim.addListener(new AnimatorListenerAdapter() {
-                    @Override public void onAnimationEnd(Animator animation) { snapTo(view); }
-                    @Override public void onAnimationCancel(Animator animation) { snapTo(view); }
+                    @Override public void onAnimationEnd(Animator animation) {
+                        snapTo(view, gen);
+                    }
+                    @Override public void onAnimationCancel(Animator animation) {
+                        snapTo(view, gen);
+                    }
                 });
+                setAlpha(1f);
                 setVisibility(View.VISIBLE);
                 moveAnim.start();
             });
         }
 
-        private void snapTo(View view) {
-            if (target != view || !view.isShown()
+        private void snapTo(View view, int gen) {
+            if (gen != generation || held || transitionRunning()
+                    || target != view || !view.isShown()
                     || view.getWidth() <= 0 || view.getHeight() <= 0) return;
             RectF dest = boundsInRoot(view);
             float inset = dpf(3f);
@@ -706,16 +864,19 @@ public class MainActivity extends Activity {
             Object tag = view.getTag();
             radius = dpf(tag instanceof Float ? (Float) tag : 16f) + inset;
             hasRect = true;
+            setAlpha(1f);
+            setVisibility(View.VISIBLE);
             invalidate();
         }
 
         /** Snap back onto the current target after layout changes (no glide). */
         void realign() {
-            // Only the topmost layer's ring may (re)appear: a main-ring
-            // realign while a sheet/setup is open was the bleed in
-            // Kenjiro's photo (ring pill on the sheet's right edge).
-            if (this != activeRing()) return;
-            if (target == null || !target.isShown() || sheetAnimating) return;
+            // Only the topmost layer's ring may (re)appear, and never
+            // during a transition: a main-ring realign while a sheet/
+            // setup is open was the bleed in Kenjiro's photo, and a
+            // sheet-ring realign mid-morph floats on unscaled bounds.
+            if (this != activeRing() || held || transitionRunning()) return;
+            if (target == null || !target.isShown()) return;
             setAlpha(1f);
             bringToFront();
             RectF dest = boundsInRoot(target);
@@ -729,15 +890,7 @@ public class MainActivity extends Activity {
             invalidate();
         }
 
-        void hide() {
-            // Forget the target too: a retained target let a later
-            // realign() resurrect this ring over another layer.
-            if (moveAnim != null) moveAnim.cancel();
-            moveAnim = null;
-            target = null;
-            hasRect = false;
-            setVisibility(View.INVISIBLE);
-        }
+        void hide() { hold(); }
 
         private RectF boundsInRoot(View view) {
             int[] rootLoc = new int[2];
@@ -750,7 +903,7 @@ public class MainActivity extends Activity {
         }
 
         @Override protected void onDraw(Canvas canvas) {
-            if (!hasRect) return;
+            if (held || !hasRect) return;
             // Refresh theme colors per draw (theme/LED change live).
             fill.setColor(Theme.withAlpha(Theme.accent(), 26));
             glow.setColor(Theme.withAlpha(Theme.accent(), 110));
@@ -955,15 +1108,15 @@ public class MainActivity extends Activity {
         // One ring layer per UI layer, stacked main < sheet < setup.
         // Only the topmost layer's ring may draw (activeRing()).
         focusRing = new FocusRingView(this);
-        focusRing.setVisibility(View.INVISIBLE);
+        focusRing.hold();
         root.addView(focusRing, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         sheetRing = new FocusRingView(this);
-        sheetRing.setVisibility(View.INVISIBLE);
+        sheetRing.hold();
         root.addView(sheetRing, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setupRing = new FocusRingView(this);
-        setupRing.setVisibility(View.INVISIBLE);
+        setupRing.hold();
         root.addView(setupRing, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1277,6 +1430,17 @@ public class MainActivity extends Activity {
         QuickPanelService.noteMainPaused();
         handler.removeCallbacks(ticker);
         handler.removeCallbacks(setupPoll);
+        // Invalidate every transition token first: animator cancel
+        // fires end callbacks, and none may re-show a ring now.
+        sheetTransitionGen++;
+        settingsPageGen++;
+        setupTransitionGen++;
+        setupSelectionGen++;
+        setupRingHeld = false;
+        entranceAnimating = false;
+        if (focusRing != null) focusRing.hold();
+        if (sheetRing != null) sheetRing.hold();
+        if (setupRing != null) setupRing.hold();
         for (ValueAnimator a : new ArrayList<>(running)) a.cancel();
         if (sheetOpen || sheetAnimating) {
             sheetOpen = false;
@@ -1384,14 +1548,7 @@ public class MainActivity extends Activity {
                 return true;
             }
             if (activate) {
-                if (first) {
-                    View f = getCurrentFocus();
-                    if (!isInActiveSheet(f)) {
-                        f = sheetDefaultFocus();
-                    }
-                    if (f != null) focusSheetView(f);
-                    if (f != null && f.isClickable()) f.performClick();
-                }
+                if (first) activateSheetSelected();
                 return true;
             }
             return gamepadButton;
@@ -1404,9 +1561,19 @@ public class MainActivity extends Activity {
                 return true;
             }
             if (code == KeyEvent.KEYCODE_BUTTON_A) {
-                View f = getCurrentFocus();
-                if (f == applyBtn && !busy) {
-                    applySelectedDirect();
+                View f = selectedMainView != null
+                        ? selectedMainView : getCurrentFocus();
+                recordInput("type=activate page=main selected="
+                        + viewLabel(f) + " activated=" + viewLabel(f)
+                        + " androidFocus=" + viewLabel(getCurrentFocus())
+                        + " focusMismatch=" + (getCurrentFocus() != f)
+                        + " mismatch=false");
+                if (f == applyBtn) {
+                    if (!busy) applySelectedDirect();
+                    return true;
+                }
+                if (f != null && f.isClickable()) {
+                    f.performClick();
                     return true;
                 }
             }
@@ -1512,6 +1679,8 @@ public class MainActivity extends Activity {
     private void runEntrance() {
         if (entranceDone || reducedMotion) { entranceDone = true; return; }
         entranceDone = true;
+        entranceAnimating = true;
+        if (focusRing != null) focusRing.hold();
         List<View> views = new ArrayList<>();
         views.add(feedCard);
         views.add(activeLine);
@@ -1532,6 +1701,23 @@ public class MainActivity extends Activity {
             a.start();
         }
         animateBarsIn();
+        // Ring held while rows rise; snap directly onto the selected
+        // mode row once the last row settles (no float/below-then-up).
+        handler.postDelayed(() -> {
+            entranceAnimating = false;
+            if (!setupVisible && !sheetOpen && !sheetAnimating
+                    && focusRing != null) {
+                View landing = selectedMainView != null
+                        ? selectedMainView : modeRows[selectedMode];
+                selectedMainView = landing;
+                Object tag = landing.getTag();
+                focusRing.moveTo(landing,
+                        tag instanceof Float ? (Float) tag : 14f);
+            }
+            recordInput("type=sheet-transition phase=entrance-end"
+                    + " ring=" + (focusRing != null
+                            ? focusRing.describe() : "none"));
+        }, 880);
     }
 
     // ---------- panel: Settings morphs from the gear (only panel) ----------
@@ -1541,10 +1727,17 @@ public class MainActivity extends Activity {
         if (sheetOpen && activeSheet == panel) closePanel();
         else if (sheetOpen) {
             // Sheet-to-sheet switch: main stays blocked/frozen in the
-            // gap, its ring never reappears between sheets.
+            // gap, its ring never reappears between sheets. Token:
+            // closePanel bumps the generation; capture it so a pause
+            // or newer transition makes this delayed open stale.
             sheetSwitchPending = true;
             closePanel();
-            handler.postDelayed(() -> openPanel(panel, opener), 540);
+            final int gen = sheetTransitionGen;
+            handler.postDelayed(() -> {
+                if (gen == sheetTransitionGen && sheetSwitchPending
+                        && !sheetOpen)
+                    openPanel(panel, opener);
+            }, 540);
         }
         else openPanel(panel, opener);
     }
@@ -1552,17 +1745,39 @@ public class MainActivity extends Activity {
     private void openPanel(final LinearLayout panel, final View opener) {
         refreshQuickPanelRows();
         refreshSettingsSummaries();
+        final int gen = ++sheetTransitionGen;
         sheetOpen = true;
         sheetAnimating = true;
         sheetAnimStartMs = android.os.SystemClock.uptimeMillis();
         sheetSwitchPending = false;
         activeSheet = panel;
         sheetOpener = opener;
-        // Freeze/hide the main layer: ring forgotten, D-pad/stick
-        // focus blocked, sheet ring snaps fresh onto its first control.
+        // Freeze/hide the main layer and HOLD every ring invisible
+        // (alpha 0/GONE) from this moment until the incoming sheet
+        // has fully morphed AND its stagger settled; only then does
+        // the ring snap directly onto the landing control.
         blockMainInput(true);
-        if (focusRing != null) focusRing.reset();
-        if (sheetRing != null) sheetRing.reset();
+        if (focusRing != null) focusRing.hold();
+        if (sheetRing != null) sheetRing.hold();
+        if (setupRing != null) setupRing.hold();
+        // Landing selection chosen before the panel is visible, so
+        // no focus event can adopt a first/default item meanwhile.
+        final View landing = panel == themeSheet
+                ? themeCards[Theme.index()]
+                : panel == aboutSheet ? aboutCloseBtn
+                : panel == updateSheet ? updateActionBtn
+                : panel == shieldSheet ? shieldCancelBtn
+                : panel == settingsSheet
+                        ? settingsLandingFocus(settingsGroup)
+                        : settingsCloseBtn;
+        if (landing != null) {
+            selectedSheetView = landing;
+            rememberSettingsSelection(landing);
+        }
+        recordInput("type=sheet-transition phase=open-start gen=" + gen
+                + " panel=" + inputPageLabel()
+                + " target=" + viewLabel(landing)
+                + " ring=hidden alpha=0 visibility=gone");
         disableScrollBars(root);
         // FLASH FIX: the panel is INVISIBLE but already laid out, so its
         // bounds are valid now. Compute pivot/start scale and apply the
@@ -1595,29 +1810,33 @@ public class MainActivity extends Activity {
         }
         panel.setVisibility(View.VISIBLE);
         panel.postOnAnimation(() -> {
+            if (gen != sheetTransitionGen || activeSheet != panel
+                    || !sheetAnimating) return;
             animatePanel(panel, startScale, 1f, 0f, 1f, 620, () -> {
+                if (gen != sheetTransitionGen || activeSheet != panel)
+                    return;
                 panel.setLayerType(View.LAYER_TYPE_NONE, null);
+                panel.setScaleX(1f);
+                panel.setScaleY(1f);
+                panel.setAlpha(1f);
+                // Stagger is timed to settle inside the morph, so
+                // bounds are final now. Explicit ring sync, not
+                // requestFocus alone. Selection may have been moved
+                // by touch during the morph: snap to current
+                // selection if it is in this sheet, else landing.
                 sheetAnimating = false;
-                // Explicit ring sync, not requestFocus alone: if the
-                // view already held focus Android fires no callback
-                // and the ring would stay hidden/stale. Initial
-                // selection must be visible with no first stick move.
-                if (panel == themeSheet) {
-                    focusSheetView(themeCards[Theme.index()]);
-                } else if (panel == updateSheet) {
-                    refreshUpdateSheet();
-                    if (updateActionBtn != null) focusSheetView(updateActionBtn);
-                } else if (panel == aboutSheet) {
-                    if (aboutGauge != null) aboutGauge.sweep();
-                    if (aboutCloseBtn != null) focusSheetView(aboutCloseBtn);
-                } else if (panel == shieldSheet) {
-                    if (shieldCancelBtn != null) focusSheetView(shieldCancelBtn);
-                } else if (panel == settingsSheet) {
-                    View def = settingsPageDefaultFocus();
-                    if (def != null) focusSheetView(def);
-                } else if (settingsCloseBtn != null) {
-                    focusSheetView(settingsCloseBtn);
-                }
+                if (panel == updateSheet) refreshUpdateSheet();
+                if (panel == aboutSheet && aboutGauge != null)
+                    aboutGauge.sweep();
+                View target = selectedSheetView;
+                if (target == null || !isInActiveSheet(target))
+                    target = landing;
+                if (target != null) focusSheetView(target);
+                recordInput("type=sheet-transition phase=open-end gen="
+                        + gen + " panel=" + inputPageLabel()
+                        + " target=" + viewLabel(target)
+                        + " ring=" + (sheetRing != null
+                                ? sheetRing.describe() : "none"));
             });
             if (opener == gearBtn) animateGear(180f);
             staggerRows(panel);
@@ -1628,11 +1847,19 @@ public class MainActivity extends Activity {
         if (!sheetOpen && !sheetAnimating) return;
         final LinearLayout panel = activeSheet != null ? activeSheet : settingsSheet;
         final View opener = sheetOpener != null ? sheetOpener : gearBtn;
+        final int gen = ++sheetTransitionGen;
         sheetOpen = false;
         sheetAnimating = true;
         sheetAnimStartMs = android.os.SystemClock.uptimeMillis();
-        if (sheetRing != null) sheetRing.reset();
-        if (focusRing != null) focusRing.reset();
+        // Ring invisible from the first close frame; it must not
+        // float over the shrinking sheet or the main screen.
+        if (sheetRing != null) sheetRing.hold();
+        if (focusRing != null) focusRing.hold();
+        if (setupRing != null) setupRing.hold();
+        recordInput("type=sheet-transition phase=close-start gen=" + gen
+                + " panel=" + inputPageLabel()
+                + " target=" + viewLabel(selectedSheetView)
+                + " ring=hidden alpha=0 visibility=gone");
         int[] openerLoc = new int[2];
         int[] panelLoc = new int[2];
         opener.getLocationOnScreen(openerLoc);
@@ -1658,6 +1885,7 @@ public class MainActivity extends Activity {
             scrimOut.start();
         }
         animatePanel(panel, panel.getScaleX(), endScale, panel.getAlpha(), 0f, 520, () -> {
+            if (gen != sheetTransitionGen) return;
             panel.setAlpha(0f);
             panel.setVisibility(View.INVISIBLE);
             panel.setLayerType(View.LAYER_TYPE_NONE, null);
@@ -1672,9 +1900,19 @@ public class MainActivity extends Activity {
                 // Fully closed: unfreeze main and snap its ring back
                 // coupled onto the selected mode row.
                 blockMainInput(false);
-                if (focusRing != null) focusRing.reset();
+                if (focusRing != null) focusRing.hold();
+                selectedMainView = modeRows[selectedMode];
                 modeRows[selectedMode].requestFocus();
+                // Snap main ring directly (held = no glide/float).
+                Object tag = modeRows[selectedMode].getTag();
+                if (focusRing != null) focusRing.moveTo(
+                        modeRows[selectedMode],
+                        tag instanceof Float ? (Float) tag : 14f);
             }
+            recordInput("type=sheet-transition phase=close-end gen="
+                    + gen + " switchPending=" + sheetSwitchPending
+                    + " ring=" + (sheetRing != null
+                            ? sheetRing.describe() : "none"));
         });
         if (opener == gearBtn) animateGear(0f);
     }
@@ -1717,11 +1955,17 @@ public class MainActivity extends Activity {
     }
 
     private void staggerRows(LinearLayout panel) {
+        // Timed to settle INSIDE the 620 ms panel morph for any child
+        // count (About footer previously ended ~850 ms, after the
+        // ring landing: ring sat below, then the row rose into it).
+        int count = Math.max(1, panel.getChildCount());
+        long step = count > 1
+                ? Math.min(45L, 200L / (count - 1)) : 0L;
         for (int i = 0; i < panel.getChildCount(); i++) {
             View v = panel.getChildAt(i);
             if (reducedMotion) { v.setAlpha(1f); v.setTranslationY(0f); continue; }
-            ValueAnimator a = anim(460);
-            a.setStartDelay(90L + i * 60L);
+            ValueAnimator a = anim(340);
+            a.setStartDelay(60L + i * step);
             a.setFloatValues(0f, 1f);
             a.addUpdateListener(x -> {
                 float t = (float) x.getAnimatedValue();
@@ -2241,8 +2485,21 @@ public class MainActivity extends Activity {
         return settingsCloseBtn;
     }
 
-    /** Show one Settings page: -1 list, 0..4 groups, 5 permissions. */
     private void showSettingsPage(int group, boolean animate) {
+        showSettingsPage(group, animate, null);
+    }
+
+    /** Show one Settings page: -1 list, 0..4 groups, 5 permissions.
+     *  Landing selection (explicit target, else remembered page item,
+     *  else page default) is chosen BEFORE the page becomes visible.
+     *  During the crossfade the ring is hidden, then snaps directly
+     *  onto the landing item: it never visibly sits on the first/
+     *  default item and never glides from there (code81 back flash:
+     *  default was focused at animation start, remembered card only
+     *  restored by a 320 ms postDelayed). */
+    private void showSettingsPage(int group, boolean animate,
+                                  View explicitTarget) {
+        final int pageGen = ++settingsPageGen;
         if (settingsPages[0] == null) { settingsGroup = group; return; }
         final int from = settingsGroup;
         settingsGroup = group;
@@ -2277,10 +2534,21 @@ public class MainActivity extends Activity {
                 page.setTranslationX(0f);
             }
             settingsPageAnimating = false;
-            if (sheetOpen && activeSheet == settingsSheet) {
-                View def = settingsPageDefaultFocus();
-                if (def != null) focusSheetView(def);
+            View landing = explicitTarget != null ? explicitTarget
+                    : settingsLandingFocus(group);
+            if (landing != null) {
+                // Selection first, ring snapped (reset = no glide).
+                selectedSheetView = landing;
+                rememberSettingsSelection(landing);
+                if (sheetOpen && activeSheet == settingsSheet) {
+                    if (sheetRing != null) sheetRing.reset();
+                    focusSheetView(landing);
+                }
             }
+            recordInput("type=sheet-transition phase=settings-page"
+                    + " gen=" + pageGen + " from=" + from + " to=" + group
+                    + " animate=false landing=" + viewLabel(landing)
+                    + " ringFirst=" + viewLabel(landing));
             return;
         }
         // Crossfade/slide: incoming prepared before it becomes visible,
@@ -2288,11 +2556,24 @@ public class MainActivity extends Activity {
         settingsPageAnimating = true;
         settingsPageAnimStartMs = android.os.SystemClock.uptimeMillis();
         final float dir = group > from ? 1f : -1f;
+        final View landing = explicitTarget != null ? explicitTarget
+                : settingsLandingFocus(group);
+        // Selection = landing BEFORE incoming is visible; ring hidden
+        // for the whole crossfade so no default/first frame can draw.
+        if (landing != null) {
+            selectedSheetView = landing;
+            rememberSettingsSelection(landing);
+        }
+        if (sheetRing != null) sheetRing.reset();
+        recordInput("type=sheet-transition phase=settings-page-start"
+                + " gen=" + pageGen + " from=" + from + " to=" + group
+                + " animate=true landing=" + viewLabel(landing)
+                + " ring=hidden alpha=0 visibility=gone"
+                + " ringFirst=" + viewLabel(landing));
         incoming.setAlpha(0f);
         incoming.setTranslationX(dpf(22) * dir);
         incoming.setVisibility(View.VISIBLE);
-        View def = settingsPageDefaultFocus();
-        if (def != null) focusSheetView(def);
+        if (landing != null) landing.requestFocus(); // best-effort only
         ValueAnimator a = anim(300);
         a.setFloatValues(0f, 1f);
         a.addUpdateListener(x -> {
@@ -2305,7 +2586,12 @@ public class MainActivity extends Activity {
             }
         });
         a.addListener(new AnimatorListenerAdapter() {
+            private boolean finished;
             @Override public void onAnimationEnd(Animator animation) {
+                if (finished) return;
+                finished = true;
+                if (pageGen != settingsPageGen || !sheetOpen
+                        || activeSheet != settingsSheet) return;
                 if (outgoing != null && outgoing != incoming) {
                     outgoing.setVisibility(View.GONE);
                     outgoing.setDescendantFocusability(
@@ -2316,16 +2602,16 @@ public class MainActivity extends Activity {
                 incoming.setAlpha(1f);
                 incoming.setTranslationX(0f);
                 settingsPageAnimating = false;
-                View def2 = settingsPageDefaultFocus();
-                // Keep ring on the item focus actually landed on
-                // (e.g. Back returns to its group card), else default.
-                View cur = getCurrentFocus();
-                if (cur != null && isInActiveSheet(cur)
-                        && sheetFocusChain().contains(cur)) {
-                    focusSheetView(cur);
-                } else if (def2 != null) {
-                    focusSheetView(def2);
-                }
+                // First visible ring position = landing item, snapped
+                // (ring was reset/hidden during the crossfade).
+                if (landing != null) focusSheetView(landing);
+                recordInput("type=sheet-transition"
+                        + " phase=settings-page-end gen=" + pageGen
+                        + " to=" + group
+                        + " ringFirst=" + viewLabel(landing)
+                        + " selected=" + viewLabel(selectedSheetView)
+                        + " ring=" + (sheetRing != null
+                                ? sheetRing.describe() : "none"));
             }
             @Override public void onAnimationCancel(Animator animation) {
                 onAnimationEnd(animation);
@@ -2342,18 +2628,16 @@ public class MainActivity extends Activity {
     private void settingsBack() {
         if (settingsPageAnimating) return;
         if (settingsGroup == 5) {
-            showSettingsPage(0, true);
-            handler.postDelayed(() -> {
-                if (permissionStrip != null) focusSheetView(permissionStrip);
-            }, reducedMotion ? 0 : 320);
+            // Land directly on the Permissions strip he came from.
+            recordInput("type=settings-back from=5 target="
+                    + viewLabel(permissionStrip));
+            showSettingsPage(0, true, permissionStrip);
         } else if (settingsGroup >= 0) {
             int back = settingsGroup;
-            showSettingsPage(-1, true);
-            handler.postDelayed(() -> {
-                if (settingsGroupCards[back] != null) {
-                    focusSheetView(settingsGroupCards[back]);
-                }
-            }, reducedMotion ? 0 : 320);
+            // Land directly on that group card, never first/default.
+            recordInput("type=settings-back from=" + back + " target="
+                    + viewLabel(settingsGroupCards[back]));
+            showSettingsPage(-1, true, settingsGroupCards[back]);
         } else {
             closePanel();
         }
@@ -2756,6 +3040,8 @@ public class MainActivity extends Activity {
                 }, 44));
         appPage.addView(settingsRowH("Run setup again",
                 "Welcome and permissions walkthrough", chevronIcon(), () -> {
+                    sheetTransitionGen++;
+                    settingsPageGen++;
                     sheetOpen = false;
                     sheetAnimating = false;
                     sheetSwitchPending = false;
@@ -2778,7 +3064,7 @@ public class MainActivity extends Activity {
                 "Create a .log file to share", chevronIcon(),
                 this::copyReport, 44));
         appPage.addView(settingsRowH("About ColdTune",
-                "Version 1.0.2-beta3 · Created by Kenny-PR",
+                "Version 1.0.2-beta4 · Created by Kenny-PR",
                 chevronIcon(), () -> openChildSheet(aboutSheet, 4), 44));
         settingsPages[5] = appPage;
         pages.addView(appPage, new FrameLayout.LayoutParams(
@@ -3198,7 +3484,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2-beta3 · AYN Odin2 Portal", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2-beta4 · AYN Odin2 Portal", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -3357,8 +3643,10 @@ public class MainActivity extends Activity {
         refreshActiveLine();
         refreshApplyButton();
         if (!setupVisible && !sheetOpen && !sheetAnimating
-                && modeRows[mode] != null && !modeRows[mode].hasFocus()) {
-            modeRows[mode].requestFocus(); // ring glides to the touched row
+                && !sheetSwitchPending && !entranceAnimating
+                && modeRows[mode] != null) {
+            selectedMainView = modeRows[mode];
+            if (!modeRows[mode].hasFocus()) modeRows[mode].requestFocus();
         }
     }
 
@@ -4358,11 +4646,42 @@ public class MainActivity extends Activity {
      */
     private void focusSetupControl(View target) {
         if (target == null) return;
+        selectedSetupView = target;
+        final int selGen = ++setupSelectionGen;
+        final int transGen = setupTransitionGen;
         target.post(() -> {
-            if (!setupVisible) return;
+            if (!setupVisible || selGen != setupSelectionGen
+                    || transGen != setupTransitionGen
+                    || selectedSetupView != target) return;
             target.requestFocus();
-            if (setupRing != null) setupRing.realign();
+            if (!setupRingHeld && setupRing != null) {
+                Object tag = target.getTag();
+                setupRing.moveTo(target,
+                        tag instanceof Float ? (Float) tag : 14f);
+            }
         });
+    }
+
+    /** Setup ring held during overlay/cascade; snap to current
+     *  selection only when the matching transition settles. */
+    private void scheduleSetupRingLanding(int transGen, long delayMs) {
+        handler.postDelayed(() -> {
+            if (!setupVisible || transGen != setupTransitionGen) return;
+            setupRingHeld = false;
+            View target = selectedSetupView != null
+                    ? selectedSetupView : setupDefaultFocus();
+            if (target != null && setupRing != null) {
+                selectedSetupView = target;
+                Object tag = target.getTag();
+                setupRing.moveTo(target,
+                        tag instanceof Float ? (Float) tag : 14f);
+            }
+            recordInput("type=sheet-transition phase=setup-end gen="
+                    + transGen + " step=" + setupStep
+                    + " target=" + viewLabel(target)
+                    + " ring=" + (setupRing != null
+                            ? setupRing.describe() : "none"));
+        }, delayMs);
     }
 
     private boolean isSetupControl(View v) {
@@ -4382,7 +4701,8 @@ public class MainActivity extends Activity {
      * D-pad walks an explicit chain per step.
      */
     private boolean handleSetupKey(int code) {
-        View f = getCurrentFocus();
+        View f = selectedSetupView;
+        if (!isSetupControl(f)) f = getCurrentFocus();
         if (!isSetupControl(f)) f = setupDefaultFocus();
         switch (code) {
             case KeyEvent.KEYCODE_BUTTON_A:
@@ -4390,6 +4710,14 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
                 if (f != null) {
+                    recordInput("type=activate page=" + inputPageLabel()
+                            + " selected=" + viewLabel(selectedSetupView)
+                            + " activated=" + viewLabel(f)
+                            + " androidFocus=" + viewLabel(getCurrentFocus())
+                            + " focusMismatch="
+                            + (getCurrentFocus() != selectedSetupView)
+                            + " mismatch=" + (f != selectedSetupView));
+                    selectedSetupView = f;
                     if (getCurrentFocus() != f) f.requestFocus();
                     f.performClick();
                 }
@@ -4432,11 +4760,17 @@ public class MainActivity extends Activity {
     }
 
     private void showSetup(boolean replay) {
-        // Ring snaps onto Get started; no glide from the Settings row
-        // that launched the replay (that left a stretched pill).
-        if (focusRing != null) focusRing.reset();
-        if (sheetRing != null) sheetRing.reset();
-        if (setupRing != null) setupRing.reset();
+        // Every ring held invisible through overlay fade + cascade;
+        // setup ring then snaps onto Get started, no float/glide.
+        final int transGen = ++setupTransitionGen;
+        sheetTransitionGen++;
+        settingsPageGen++;
+        setupRingHeld = !reducedMotion;
+        if (focusRing != null) focusRing.hold();
+        if (sheetRing != null) sheetRing.hold();
+        if (setupRing != null) setupRing.hold();
+        recordInput("type=sheet-transition phase=setup-start gen="
+                + transGen + " ring=hidden alpha=0 visibility=gone");
         // Main layer fully gone under setup: no main ring, no main
         // scrollbar, no main D-pad/stick focus bleeding through.
         blockMainInput(true);
@@ -4473,15 +4807,17 @@ public class MainActivity extends Activity {
         }
         setupGauge.sweep();
         focusSetupControl(getStartedBtn);
-        // Cascade moves the column for ~700ms; re-couple the ring to
-        // the button's final bounds once it settles.
-        handler.postDelayed(() -> {
-            if (setupVisible && setupRing != null) setupRing.realign();
-        }, 750);
+        scheduleSetupRingLanding(transGen, reducedMotion ? 0 : 750);
     }
 
     private void goSetupStep(int step) {
         if (step == setupStep || step < 1 || step > 3) return;
+        final int transGen = ++setupTransitionGen;
+        setupRingHeld = !reducedMotion;
+        if (setupRing != null) setupRing.hold();
+        recordInput("type=sheet-transition phase=setup-step-start gen="
+                + transGen + " to=" + step
+                + " ring=hidden alpha=0 visibility=gone");
         final LinearLayout from = setupSteps[setupStep - 1];
         final LinearLayout to = setupSteps[step - 1];
         setupStep = step;
@@ -4549,9 +4885,7 @@ public class MainActivity extends Activity {
             }
             focusSetupControl(startPlayingBtn);
         }
-        handler.postDelayed(() -> {
-            if (setupVisible && setupRing != null) setupRing.realign();
-        }, 750);
+        scheduleSetupRingLanding(transGen, reducedMotion ? 0 : 750);
     }
 
     private boolean[] currentSetupPermissions() {
@@ -4624,6 +4958,12 @@ public class MainActivity extends Activity {
     }
 
     private void finishSetup() {
+        final int transGen = ++setupTransitionGen;
+        setupRingHeld = true;
+        if (setupRing != null) setupRing.hold();
+        if (focusRing != null) focusRing.hold();
+        recordInput("type=sheet-transition phase=setup-finish-start gen="
+                + transGen + " ring=hidden alpha=0 visibility=gone");
         getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                 .putBoolean("setupDone", true).apply();
         if (QuickPanel.ready(this)) {
@@ -4634,15 +4974,27 @@ public class MainActivity extends Activity {
         setupVisible = false;
         refreshQuickPanelRows();
         Runnable done = () -> {
+            if (transGen != setupTransitionGen) return;
             setupOverlay.setVisibility(View.GONE);
             setupOverlay.setAlpha(1f);
-            if (setupRing != null) setupRing.reset();
-            if (sheetRing != null) sheetRing.reset();
+            setupRingHeld = false;
+            if (setupRing != null) setupRing.hold();
+            if (sheetRing != null) sheetRing.hold();
             if (mainContent != null) mainContent.setVisibility(View.VISIBLE);
             blockMainInput(false);
-            // Main ring snaps onto the selected mode row, correctly coupled.
-            if (focusRing != null) focusRing.reset();
+            // Main ring snaps onto the selected mode row, no float.
+            if (focusRing != null) focusRing.hold();
+            selectedMainView = modeRows[selectedMode];
             modeRows[selectedMode].requestFocus();
+            Object tag = modeRows[selectedMode].getTag();
+            if (focusRing != null) focusRing.moveTo(
+                    modeRows[selectedMode],
+                    tag instanceof Float ? (Float) tag : 14f);
+            recordInput("type=sheet-transition phase=setup-finish-end gen="
+                    + transGen + " target="
+                    + viewLabel(modeRows[selectedMode])
+                    + " ring=" + (focusRing != null
+                            ? focusRing.describe() : "none"));
         };
         if (reducedMotion) {
             done.run();

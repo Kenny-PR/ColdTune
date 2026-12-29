@@ -97,6 +97,9 @@ public class QuickPanelService extends AccessibilityService {
     private View scrimView;
     private LinearLayout panelView;
     private RingView ring;
+    // Ring/A single source of truth (same stale-focus bug class as
+    // Settings): Android focus is best-effort, this is truth.
+    private View selectedPanelView;
     private final LinearLayout[] modeRows = new LinearLayout[5];
     private TextView autoCardSub;
     private final Icons.IconView[] checkViews = new Icons.IconView[5];
@@ -548,7 +551,7 @@ public class QuickPanelService extends AccessibilityService {
         startFps();
         panelView.post(() -> {
             int focus = activeMode >= 0 ? activeMode : 1;
-            if (modeRows[focus] != null) modeRows[focus].requestFocus();
+            focusPanelView(modeRows[focus]);
         });
     }
 
@@ -900,13 +903,34 @@ public class QuickPanelService extends AccessibilityService {
     }
 
     /** No Android focus rectangle: the gliding cyan ring is the focus. */
+    private void focusPanelView(View v) {
+        if (v == null) return;
+        selectedPanelView = v;
+        v.requestFocus();
+    }
+
+    private View panelSelectedOrFocus() {
+        View sel = selectedPanelView;
+        if (sel != null && sel.isShown()) return sel;
+        return rootView != null ? rootView.findFocus() : null;
+    }
+
     private void makeFocusable(View v, float cornerRadiusDp) {
         v.setFocusable(true);
         v.setClickable(true);
         v.setDefaultFocusHighlightEnabled(false);
         v.setStateListAnimator(null);
+        v.setOnTouchListener((view, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                selectedPanelView = view;
+            }
+            return false;
+        });
         v.setOnFocusChangeListener((view, hasFocus) -> {
-            if (hasFocus && ring != null) ring.moveTo(view, cornerRadiusDp);
+            if (hasFocus) {
+                selectedPanelView = view;
+                if (ring != null) ring.moveTo(view, cornerRadiusDp);
+            }
         });
     }
 
@@ -925,7 +949,7 @@ public class QuickPanelService extends AccessibilityService {
                 }
                 if (code == KeyEvent.KEYCODE_DPAD_LEFT
                         || code == KeyEvent.KEYCODE_DPAD_RIGHT) {
-                    View f = findFocus();
+                    View f = panelSelectedOrFocus();
                     boolean right = code == KeyEvent.KEYCODE_DPAD_RIGHT;
                     if (f instanceof SeekBar) {
                         if (f instanceof IconSlider && ((IconSlider) f).locked) return true;
@@ -937,7 +961,7 @@ public class QuickPanelService extends AccessibilityService {
                     }
                 }
                 if (code == KeyEvent.KEYCODE_BUTTON_A) {
-                    View f = findFocus();
+                    View f = panelSelectedOrFocus();
                     if (f != null && f.isClickable() && (!(f instanceof SeekBar)
                             || (f instanceof IconSlider && ((IconSlider) f).locked))) {
                         f.performClick();
@@ -1889,7 +1913,7 @@ public class QuickPanelService extends AccessibilityService {
         fanView.post(() -> {
             int idx = indexOf(FAN_VALUES, fanMode);
             View target = fanRows[idx >= 0 ? idx : 1];
-            if (target != null) target.requestFocus();
+            focusPanelView(target);
         });
     }
 
@@ -1900,7 +1924,7 @@ public class QuickPanelService extends AccessibilityService {
         swapViews(mainScroll, fanView, false);
         refreshFan();
         mainScroll.post(() -> {
-            if (fanMenuRow != null) fanMenuRow.requestFocus();
+            focusPanelView(fanMenuRow);
         });
     }
 
@@ -2073,9 +2097,9 @@ public class QuickPanelService extends AccessibilityService {
         swapViews(paletteView, mainScroll, true);
         paletteView.post(() -> {
             for (View sw : swatchViews) {
-                if (sw != null && isSwatchSelected(sw)) { sw.requestFocus(); return; }
+                if (sw != null && isSwatchSelected(sw)) { focusPanelView(sw); return; }
             }
-            if (swatchViews[8] != null) swatchViews[8].requestFocus();
+            focusPanelView(swatchViews[8]);
         });
     }
 
@@ -2086,7 +2110,7 @@ public class QuickPanelService extends AccessibilityService {
         swapViews(mainScroll, paletteView, false);
         refreshLed();
         mainScroll.post(() -> {
-            if (ledMenuRow != null) ledMenuRow.requestFocus();
+            focusPanelView(ledMenuRow);
         });
     }
 
@@ -2301,6 +2325,7 @@ public class QuickPanelService extends AccessibilityService {
         bar.setDefaultFocusHighlightEnabled(false);
         bar.setStateListAnimator(null);
         bar.setOnFocusChangeListener((view, hasFocus) -> {
+            if (hasFocus) selectedPanelView = view;
             if (hasFocus && ring != null) ring.moveTo(view, 16f);
             if (QuickPanel.animationsEnabled(this)) {
                 view.animate().scaleY(hasFocus ? 1.18f : 1f).setDuration(220)
@@ -2344,6 +2369,7 @@ public class QuickPanelService extends AccessibilityService {
             visual = Math.max(0, Math.min(100, progress)) / 100f;
             super.setProgress(Math.max(0, Math.min(100, progress)));
             setOnFocusChangeListener((view, hasFocus) -> {
+                if (hasFocus) selectedPanelView = view;
                 if (hasFocus && ring != null) ring.moveTo(view, 19f);
                 if (QuickPanel.animationsEnabled(QuickPanelService.this)) {
                     view.animate().scaleY(hasFocus ? 1.07f : 1f)

@@ -4,6 +4,91 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.2-beta4 (pre-release)
+
+versionCode: 84
+
+- Settings A button now opens exactly the item the selection
+  ring is on. Before, moving the stick moved the ring but A
+  could open the first setting.
+- Selection ring no longer flashes on the first option when
+  going back, and no longer floats in the air when opening
+  About or coming back from it. It lands directly where you
+  were.
+- English labels everywhere: CPU clusters read
+  Efficiency / Performance / Prime in the app, panel, live
+  speeds, and log file.
+- Memory Shield (off by default, AYN Odin2 Portal only): helps
+  Android close background apps before it closes your game or
+  ColdTune in heavy games. Background apps may close sooner.
+  Turn it off before a system update (OTA) or uninstalling.
+- Cache Guard is gentler: far fewer cache drops, only when
+  available RAM is truly low, with longer waits between drops.
+- Settings is organized into five groups (Quick Panel,
+  Performance, Memory, Display, App).
+- Panel triggers: M1/M2, both sticks L3+R3, and an optional
+  floating button.
+- FPS HUD stays visible in game instead of disappearing until
+  you touch the screen.
+- Save log file creates a .log file you can share, instead of
+  copy-pasting a long report.
+- If Android closes ColdTune, the watchdog brings it back and
+  reapplies the mode you set. Your setting wins.
+- Compatibility: ColdTune is made for the AYN Odin2 Portal only.
+  Other devices are not confirmed to work, even if the app opens.
+
+## Changelog — v1.0.2-about-ring-transition-test (tester build, not published)
+
+versionCode: 83
+
+- About/child-sheet ring no longer floats during the sheet morph
+  or on return to Settings. Code82 fixed the Settings page
+  crossfade but missed child sheets: the focus-change listener
+  ignored settingsPageAnimating yet not sheetAnimating, so a focus
+  event during the 620 ms morph re-showed the ring on unscaled
+  bounds while children were still staggering (About footer ended
+  ~850 ms), then the landing move glided from that wrong rect.
+  Now every ring is held alpha 0/GONE from transition start until
+  morph + stagger settle (stagger retimed inside the morph), then
+  snaps directly onto the landing button/row. Transition
+  generation tokens invalidate stale animator/postDelayed/focus
+  callbacks; focus events during transitions neither adopt
+  selection nor show a ring. Same hold audited for Settings
+  pages, setup cascade/steps/finish, main entrance and close to
+  main. Code81 A target and code82 page return preserved. INPUT
+  log records sheet-transition start/end, generation, target and
+  ring visibility.
+
+## Changelog — v1.0.2-settings-ring-return-test (tester build, not published)
+
+versionCode: 82
+
+- Settings Back no longer flashes the ring on the first/default
+  item before landing where you were. Root cause: page transition
+  focused the page default at animation start and only restored
+  the remembered card/row 320 ms later. Landing selection is now
+  chosen before the page becomes visible (explicit Back target,
+  else remembered per-page selection, else default), the ring is
+  hidden during the crossfade and snaps directly onto the landing
+  item. Same for entering a group, Permissions back, returning
+  from Theme/About/Updates/Shield child sheets, and close/reopen
+  Settings. A-button target fix from code81 preserved. INPUT log
+  records settings-back target and ringFirst landing.
+
+## Changelog — v1.0.2-settings-a-target-test (tester build, not published)
+
+versionCode: 81
+
+- Settings A button now activates exactly the ring-selected
+  item. Root cause: stick/D-pad moved the ring via the tracked
+  selection, but A read Android focus and fell back to the
+  first/default item when requestFocus() had silently failed,
+  so A opened the first setting. Touch worked because the tap
+  target itself received the click. Ring, stick, D-pad, touch
+  and A now share one selected item per layer (Settings and
+  sub-sheets, main menu, setup, quick panel). INPUT log now
+  records selected vs activated label/index and mismatch.
+
 ## Changelog — v1.0.2-beta3 (pre-release)
 
 versionCode: 80

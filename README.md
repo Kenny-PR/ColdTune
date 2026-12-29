@@ -98,9 +98,9 @@ trigger can be turned on or off in Settings:
   and Android confirms every install.
 
 Current stable release: **v1.0.1** (versionCode: 56).
-Current beta: **v1.0.2-beta3** (versionCode: 80), with Memory Shield,
+Current beta: **v1.0.2-beta4** (versionCode: 84), with Memory Shield,
 gentler Cache Guard, organized Settings, panel triggers, a steadier
-FPS HUD, and Save log file.
+FPS HUD, Save log file, and Settings A-button / selection-ring fixes.
 
 ## Requirements
 
@@ -130,7 +130,7 @@ Android SDK (platform 34, build-tools 34.0.0).
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
 ./build.sh
-# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.2-beta3.apk
+# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.2-beta4.apk
 # Override the output path with OUT=/path/to/ColdTune.apk ./build.sh
 ```
 
