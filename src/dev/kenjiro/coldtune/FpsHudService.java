@@ -140,7 +140,7 @@ public class FpsHudService extends Service {
         if (hud == null) {
             wm = (WindowManager) getSystemService(WINDOW_SERVICE);
             hud = buildHud();
-            meter = FpsMeter.acquire(this);
+            meter = FpsMeter.acquire(this, "hud");
         }
         if (!running || thread == null || !thread.isAlive()) {
             running = true;
@@ -302,13 +302,18 @@ public class FpsHudService extends Service {
 
     private void loop() {
         while (running) {
+            // HUD on = sampling on, same central 1 Hz stream the
+            // panel reads; no touch or panel open needed to keep
+            // it alive, and a dead sampler restarts here.
+            FpsMeter.ensureSampling("hud");
             FpsMeter.Snapshot s = meter != null ? meter.sample() : null;
             boolean auto = AutoFps.isEnabled(this) || AutoFps.running;
             int mode = auto ? TuneEngine.MODE_AUTO : manualMode();
             String fps = "— FPS";
             String target = "";
-            if (s != null && s.main != null && s.main.fps > 0) {
-                fps = String.format(Locale.US, "%.0f FPS", s.main.fps);
+            if (s != null && s.displayFps > 0) {
+                // Display validity only; Auto uses autoValid.
+                fps = String.format(Locale.US, "%.0f FPS", s.displayFps);
                 if (!auto) target = String.format(Locale.US, "%.1f ms", s.main.avgMs);
             }
             if (auto) target = "Target " + AutoFps.target(this);
@@ -433,7 +438,7 @@ public class FpsHudService extends Service {
         }
         hud = null;
         hudAdded = false;
-        if (meter != null) { FpsMeter.release(); meter = null; }
+        if (meter != null) { FpsMeter.release("hud"); meter = null; }
         super.onDestroy();
     }
 }

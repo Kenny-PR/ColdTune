@@ -167,7 +167,7 @@ public final class AutoFps {
         if (!applyWithRecovery(ctx, sink, "start", START_STEP, pkg)) return;
         if (onChange != null) onChange.run();
 
-        FpsMeter meter = FpsMeter.acquire(ctx);
+        FpsMeter meter = FpsMeter.acquire(ctx, "auto");
         PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
         int stableEvals = 0;
         int downStreak = 0;
@@ -189,7 +189,7 @@ public final class AutoFps {
                     if (snap.atMs != lastSnapAt) {
                         lastSnapAt = snap.atMs;
                         lastDiag = snap.diag;
-                        if (snap.ghost || snap.stale || snap.main == null
+                        if (!snap.autoValid || snap.ghost || snap.stale || snap.main == null
                                 || snap.main.fps <= 0) {
                             // Menu/loading/stale/-- presents are not
                             // gameplay evidence. Counted even when
@@ -359,7 +359,7 @@ public final class AutoFps {
                 if (onChange != null) onChange.run();
             }
         } finally {
-            FpsMeter.release();
+            FpsMeter.release("auto");
             running = false;
             sink.log("Auto FPS controller stopped at step " + (step + 1)
                     + "/" + STEPS + " (" + lastReason + ").");

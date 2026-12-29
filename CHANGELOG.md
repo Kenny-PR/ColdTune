@@ -4,6 +4,299 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.2-beta3 (pre-release)
+
+versionCode: 79
+
+- Memory Shield (off by default, AYN Odin2 Portal only): helps
+  Android close background apps before it closes your game or
+  ColdTune in heavy games. Background apps may close sooner.
+  Turn it off before a system update (OTA) or uninstalling.
+- Cache Guard is gentler: far fewer cache drops, only when
+  available RAM is truly low, with longer waits between drops.
+- Settings is organized into five groups (Quick Panel,
+  Performance, Memory, Display, App). Stick navigation and the
+  selection ring are fixed.
+- Panel triggers: M1/M2, both sticks L3+R3, and an optional
+  floating button.
+- FPS HUD stays visible in game instead of disappearing until
+  you touch the screen.
+- Save log file creates a .log file you can share, instead of
+  copy-pasting a long report.
+- If Android closes ColdTune, the watchdog brings it back and
+  reapplies the mode you set. Your setting wins.
+- Compatibility: ColdTune is made for the AYN Odin2 Portal only.
+  Other devices are not confirmed to work, even if the app opens.
+
+## Changelog — v1.0.2-fps-display-fallback-test (tester build, not published)
+
+versionCode: 78
+
+- FPS display validity separated from Auto validity (Minecraft
+  Dungeons log: 324 samples, 144 ghost, 118 stale; HUD blank in
+  game, touch/exit/quick menu revived it; diagnostics only showed
+  the launcher after exit). HUD and panel now display any credible
+  presenting signal: ghost latency/global windows display their
+  computed FPS clamped to refresh, stale windows hold the last
+  displayed FPS for 5 s while re-probing, and "--" appears only
+  after 5 s with no credible frames. Panel and HUD read the same
+  snapshot/displayFps, so opening the panel cannot change what
+  displays.
+- Auto validity stays strict: display-fallback and hold samples
+  are ghost with autoValid=false; Auto holds and never decides or
+  climbs on them.
+- Unknown SurfaceView/BLAST layers are always probed even when
+  foreground-package layers exist (a game launched through
+  DroidDeck may draw under another package while foreground stays
+  the launcher). Foreground package/activity/SurfaceView/BLAST
+  layers rank first.
+- FPS diagnostics: last 200, each with real timestamp, foreground
+  package, full untruncated layer name, frames, verdict,
+  displayed FPS, autoValid, consumers, stale age, re-probe reason,
+  and top candidate layers with presents/score plus excluded
+  layers with reasons on every re-probe.
+- Limitation: global TimeStats is whole-screen and cannot exclude
+  ColdTune HUD/panel, system bars or touch/pointer layers, so it
+  is display-only fallback evidence, never Auto evidence.
+
+## Changelog — v1.0.2-fps-hud-steady-test (tester build, not published)
+
+versionCode: 77
+
+- FPS HUD no longer comes and goes (Minecraft Dungeons: FPS only
+  appeared on touch, then blanked after a couple of seconds while
+  the quick menu showed it). Causes: the meter locked onto one
+  layer and only re-probed after 1.5 s stale, so a touch-only UI
+  layer could hold the lock while the game surface presented
+  underneath; two >=100 ms frame gaps in the 2 s window marked a
+  presenting game as ghost/idle; the display hold expired at
+  1.5 s and failed across latency/TimeStats signal switches; a
+  stopped sampler was never restarted by the HUD.
+- One central sampler shared by panel, HUD and Auto with named
+  consumers; HUD on keeps sampling at the same 1 Hz cadence with
+  no touch needed, and the HUD loop restarts a dead sampler.
+  Panel and HUD read the same snapshot value/source.
+- Layer candidates re-probed periodically (4 s), when the locked
+  layer goes quiet (800 ms), and on stale; scored by recent
+  presents weighted by surface class (SurfaceView/BLAST first),
+  touch/input layers excluded, hysteresis so equal layers do not
+  flap. Lock only holds while frames advance.
+- Hitchy-but-presenting gameplay (enough active frames covering
+  the window) is valid FPS, with idle gaps counted as late so
+  Auto never downshifts on hitches; idle-dominated menu/loading
+  windows stay ghost and Auto holds, never climbs.
+- Last valid FPS held for display up to 3 s while re-probing
+  (ghost, so Auto ignores it); "--" only when truly no frames
+  present (pause/exit). Touch neither required nor resets it.
+- FPS log lines now include consumers, stale age, re-probe
+  reason and displayed value.
+
+## Changelog — v1.0.2-settings-ring-test (tester build, not published)
+
+versionCode: 76
+
+- Settings selection ring visible again. Root cause: every sheet
+  carries 18dp elevation and the focus ring carried none, so
+  Android drew the sheet over the ring — focus moved with the
+  stick but no ring showed around the selected card/row. Rings
+  (main, sheet, setup, and the quick-panel ring over its 20dp
+  panel) now sit at 64dp elevation/translationZ, always above
+  cards. Ring is stronger: 3dp theme-accent stroke, soft glow,
+  slight accent fill lift, 3dp padding outside the item so the
+  full ring stays inside the sheet.
+- Selection sync: initial item ringed on sheet open with no first
+  stick move; group enter, B back (returns ringed to its group
+  card), permissions, child sheets, A activation and touch all
+  point chain index, Android focus and ring at the same item.
+  Explicit ring move even when Android fires no focus callback.
+- INPUT log lines now include ring target, bounds, visible,
+  alpha and Z.
+
+## Changelog — v1.0.2-settings-stick-direction-test (tester build, not published)
+
+versionCode: 75
+
+- Settings stick direction bounce fixed. Kenjiro's code74 INPUT
+  log proved stick events arrive and focus moves, but one
+  diagonal push flipped dominant axis Y -> X (x=-0.87 y=0.91,
+  then x=-0.89 y=0.88) and stepped backwards in the vertical
+  list. Now Y has priority: |y| >= 0.35 chooses up/down
+  regardless of x; pure left/right only when y is below the
+  deadzone and |x| > 0.90. A direction latch blocks the
+  opposite step until the stick returns to neutral or a clear
+  opposite push (|axis| > 0.75) after 300 ms. Hold repeat:
+  first step immediate, repeat after 350 ms, then every 220 ms;
+  axis flips never step. Right stick follows the same rules,
+  hat unchanged. INPUT log now records chosen direction and
+  latch reason.
+- "Save log file" (Settings > App and About) replaces
+  copy-pasting report text: it creates a timestamped .log file
+  (coldtune-YYYYMMDD-HHMMSS.log), saves it to
+  Downloads/ColdTune via MediaStore (no storage permission,
+  app-files fallback), and opens the Android share sheet with
+  the file attached through a non-exported content provider, so
+  it can be sent to chat/Discord as a file. Clipboard copy is
+  secondary fallback only.
+
+## Changelog — v1.0.2-settings-stick-diagnostic-test (tester build, not published)
+
+versionCode: 74
+
+- Settings stick, second fix: stick routing no longer checks the
+  event source at all — any deflected X/Y/Z/RZ/hat axis while a
+  sheet is open moves focus (deadzone 0.35, repeat 220 ms), via
+  Activity dispatch, onGenericMotionEvent, and a root-view
+  fallback listener. Focus chain falls back to the last ring
+  target and moves the ring explicitly. Transition input trap
+  expires after 350 ms even if an animation is cancelled.
+- Copy report gains an INPUT section: last 20 input events with
+  source, action, keycode, axes, page, focus, chain size and the
+  move/block decision, so a still-dead stick leaves evidence.
+
+## Changelog — v1.0.2-settings-stick-fix-test (tester build, not published)
+
+versionCode: 73
+
+- Settings stick navigation fixed: left stick, right stick and
+  D-pad now move through the group cards and every row inside
+  Quick Panel, Permissions, Performance, Memory, Display, App,
+  Theme, Updates, About and the Memory Shield warning. One step
+  per push, hold repeats steadily, Close/Back reachable.
+- Removed the "Pick a group" message from the main Settings
+  screen; the group breadcrumb (Settings > Quick Panel) stays.
+
+## Changelog — v1.0.2-settings-organized-test (tester build, not published)
+
+versionCode: 72
+
+- Settings organized into 5 groups (Kenjiro approved the mockups):
+  Quick Panel, Performance, Memory, Display and App. The main
+  Settings screen shows one big card per group with a live summary
+  (Ready / Permission missing, Auto target, Shield ON/OFF, theme,
+  version); A or touch opens the group, B steps back one level,
+  outside tap closes. Each group fits on one screen, no long scroll.
+- Quick Panel group holds the panel toggle, M1/M2, L3+R3 and
+  floating button triggers, plus a permissions strip (green when
+  ready, amber when missing) that opens the two permission rows.
+- Memory group puts Memory Shield first, then Cache Guard and
+  Clear RAM. Display group holds FPS HUD, Theme, Match LED color
+  (moved out of the Theme sheet), Animations and Show power use.
+  App group keeps updates together with setup, Copy report, About.
+- Nothing removed: same settings, same defaults, same actions.
+  Theme/Updates/About/Memory Shield warning return to their group
+  on B or Close.
+
+## Changelog — v1.0.2-panel-triggers-test (tester build, not published)
+
+versionCode: 71
+
+- Alternate quick panel triggers (Kenjiro approved): Settings
+  "Panel trigger" toggles, independent so Portal users keep
+  M1/M2. M1/M2 buttons ON by default (exact proven codes,
+  unchanged). Both sticks L3+R3 ON by default as backup for
+  devices without rear buttons: panel toggles only when the
+  second stick is pressed while the first is held, latches
+  until both are released, 500 ms debounce; a single L3/R3
+  click always passes through to the game untouched.
+- Floating button OFF by default: small Cold Gauge glass circle
+  over other apps, tap toggles the panel, drag moves it and
+  snaps to the nearest edge (position remembered), long-press
+  turns it off. Hides while the panel or ColdTune itself is in
+  front; only its own bounds capture touch.
+- Watchdog v7: getevent wake-on-press also honors L3+R3
+  (BTN_THUMBL/BTN_THUMBR) and the per-trigger toggles while
+  ColdTune is dead; still never acts while the app is alive.
+- Copy report gains a PANEL_TRIGGERS section (trigger states,
+  last trigger source, floating position); panel footer and
+  setup/About text mention M1/M2 or L3+R3.
+- Compatibility wording: confirmed on AYN Odin2 Portal; Odin 2
+  and Odin 2 Mini are the same hardware family and may work but
+  are not confirmed; other devices are not confirmed to work.
+
+## Changelog — v1.0.2-cache-guard-spacing-test (tester build, not published)
+
+versionCode: 70
+
+- Cache Guard spacing fix (Kenjiro log 2026-12-29: Memory Shield
+  kept ColdTune alive ~19 min at real pressure, but Cache Guard
+  dropped cache 63 times in ~18 min, many freeing 0-35 MB).
+  Decisions now use available RAM first, not free RAM alone:
+  gentle drops wait 60 s, firm 30 s, critical 20 s only when
+  available RAM is truly low (<384 MB, or free <96 MB with
+  available <512 MB), emergency under 256 MB available. Small
+  new-cache amounts are ignored. A drop freeing under 64 MB
+  doubles the next cooldown (max 5 min); under 32 MB pauses
+  non-emergency drops for 5 min. Backoff resets when available
+  RAM recovers over 1.5 GB or the foreground app changes.
+- With Memory Shield on, Cache Guard backs off further: gentle
+  and firm in-app drops are off, only critical/emergency remain,
+  because the game and ColdTune are already protected and the
+  root shield watcher is the safety net (its gentle cache drops
+  are now spaced 60 s too). In-app and watchdog drops share a
+  timestamp so they cannot double-drop within 20 s.
+- Watchdog v6 + report fix: Memory Shield state/foreground/
+  candidate/watcher files now live where the watchdog actually
+  looks (internal files dir; code69 wrote external, so the
+  watcher never saw the foreground game and Copy report falsely
+  said watcher=no-actions-yet). Watcher actions are counted,
+  persisted across watchdog restarts, and the report falls back
+  to the watchdog log if the state file is missing.
+- Builds on code69 Memory Shield, unchanged apply/restore/gate.
+
+## Changelog — v1.0.2-memory-shield-test (tester build, not published)
+
+versionCode: 69
+
+- Memory Shield (experimental, Portal 2 only, off by default):
+  Settings toggle with a warning confirm. When on, Android's
+  low-memory killer can only close background apps (adj 201 and
+  above), so your game and ColdTune stay alive at ~90% RAM and
+  M1/M2 keep answering. Background apps may close sooner;
+  extreme memory can still freeze the device or invoke the
+  kernel OOM killer. Turn it off before a system update (OTA)
+  or uninstalling ColdTune.
+- Proven reversible on Kenjiro's Portal firmware first
+  (2026-12-29): lmkd_native use_new_strategy=false,
+  critical=201, kill_timeout_ms=101, readback exact, restore
+  back to original nulls. ColdTune refuses foreign lmkd values,
+  never writes oom_score_adj, never uses setprop, and restores
+  only its own values (toggle off, boot leftover, force-stop,
+  uninstall via the watchdog).
+- Watchdog v5 adds a root memory watcher while the shield is
+  on: cache drops below 512 MB available, then closes eligible
+  background user apps (largest first) below 256/128 MB. Never
+  the foreground game, never ColdTune; unknown foreground means
+  cache only. Copy report gains a MEMORY_SHIELD section.
+- Builds on the code68 RAM90 survival test (watchdog revival,
+  M1/M2 wake-on-press, root cache guard), unchanged.
+
+## Changelog — v1.0.2-ram90-survival-test (tester build, not published)
+
+versionCode: 68
+
+- Stronger survival at ~90% RAM (Kenjiro, 2026-12-29: Android
+  still kills ColdTune). Honest limit: no background app can
+  guarantee never being killed at 90% RAM without stealing
+  priority from the game, and ColdTune still never writes a
+  negative oom_score_adj. This makes kills rarer/shorter and
+  the panel answer anyway.
+- Watchdog v4: checks every 2 s, service heartbeat every 2 s,
+  revive when process gone + heartbeat >3 s or heartbeat >8 s,
+  revive cooldown 8 s, wedged-watchdog takeover >10 s.
+- Root-side critical cache guard inside the watchdog, only
+  while ColdTune is dead/stale and Cache Guard was on: drops
+  clean file cache at most every 10 s when MemFree <160 MB and
+  Cached >256 MB, or MemFree <96 MB and Cached >128 MB, so
+  revival is not instantly re-killed. Never fights the in-app
+  Cache Guard while the app is alive.
+- M1/M2 wake-on-press: optional getevent watcher (BTN_Z/BTN_C,
+  codes 0135/0132) starts ColdTune with OPEN_PANEL only while
+  the app is absent/stale, debounced 3 s, no input grab, does
+  nothing while the app is alive. Service waits up to 5 s for
+  accessibility to bind and opens the panel once.
+- Earlier self-trim also sheds FPS meter state; Copy report
+  adds own pid/pssKb/rssKb/oomScoreAdj.
+
 ## Changelog — v1.0.2-updater-ranking-fix-test (tester build, not published)
 
 versionCode: 67

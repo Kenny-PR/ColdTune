@@ -25,12 +25,12 @@ import java.util.List;
  * the app into its internal files dir and launched through the
  * existing PServer transact (root shell, same channel as mode
  * applies). It survives the app process being LMK-killed because it
- * is not part of that process. Every 5 s it checks the heartbeat
- * file the service beats every 5 s (mtime, with the epoch-seconds
+ * is not part of that process. Every 2 s it checks the heartbeat
+ * file the service beats every 2 s (mtime, with the epoch-seconds
  * content as fallback) plus whether the app process exists. If the
- * process is gone and the heartbeat is over 6 s old (at
- * least one missed 5 s beat plus grace), or the heartbeat is
- * over 15 s old regardless (three missed beats), it runs
+ * process is gone and the heartbeat is over 3 s old, or the
+ * heartbeat is over 8 s old regardless (v4, 90% RAM report
+ * 2026-12-29: kills/revival must both be faster), it runs
  *   am start-foreground-service -a dev.kenjiro.coldtune.GUARD
  *       -n dev.kenjiro.coldtune/.ColdTuneService
  * as root, which is not subject to the background FGS-start refusal
@@ -40,14 +40,23 @@ import java.util.List;
  *
  * Scope is exactly the survival scope: Quick Panel enabled+ready
  * and/or Cache Guard on. Turning both off writes a stop file and
- * removes the enabled file; the script exits within one 5 s loop.
+ * removes the enabled file; the script exits within one 2 s loop.
  * It also exits if the enabled file carries a newer script version
  * (so an updated script replaces it on the next ensure) and refuses
  * to revive a package the user force-stopped. Single instance via
  * atomic mkdir lock with owner pid + owner heartbeat; a dead or
- * wedged (own heartbeat >20 s) owner is killed and taken over.
+ * wedged (own heartbeat >10 s) owner is killed and taken over.
  * No flock: its fd was inherited by hung children and blocked
  * every relaunch after the watchdog shell died (2026-12-28).
+ *
+ * v4 also drops clean file cache root-side, spaced (v6: shared
+ * 20 s cooldown with in-app Cache Guard via cache-drop.state),
+ * only while ColdTune is dead/stale and Cache Guard was on, so
+ * revival is not instantly re-killed; and an optional getevent
+ * watcher wakes the service with OPEN_PANEL on M1/M2
+ * (BTN_Z/BTN_C) or the L3+R3 combo (BTN_THUMBL/BTN_THUMBR)
+ * only while the app is absent/stale, never
+ * grabbing input and never acting while the app is alive.
  *
  * The alarm in RestartReceiver stays as fallback for devices where
  * PServer is unavailable or the script cannot launch.
@@ -62,7 +71,7 @@ final class RevivalWatchdog {
     static final String LOG_NAME = "revival-watchdog.log";
     /** Bump when the script text changes; the running script exits
      *  when the enabled file carries a different version. */
-    private static final String VERSION = "watchdog-v3";
+    private static final String VERSION = "watchdog-v7";
 
     /** Launch transacts are throttled: the script dedupes itself,
      *  but there is no reason to spawn shells constantly. Forced
@@ -104,6 +113,9 @@ final class RevivalWatchdog {
             writeAtomic(new File(dir, ENABLED_NAME),
                     VERSION + " panel=" + (ColdTuneService.panelSurvival(ctx) ? 1 : 0)
                             + " guard=" + (CacheGuard.isEnabled(ctx) ? 1 : 0)
+                            + " shield=" + (MemoryShield.isEnabled(ctx) ? 1 : 0)
+                            + " trigm=" + (QuickPanel.triggerM1M2(ctx) ? 1 : 0)
+                            + " trigs=" + (QuickPanel.triggerSticks(ctx) ? 1 : 0)
                             + " epoch=" + (System.currentTimeMillis() / 1000) + "\n");
             File heartbeat = new File(dir, HEARTBEAT_NAME);
             if (!heartbeat.exists()) beatFile(ctx);
@@ -131,7 +143,7 @@ final class RevivalWatchdog {
 
     /**
      * Clean stop for panel+guard off: stop file + enabled removed.
-     * The script exits within one 5 s loop. We never kill it by pid
+     * The script exits within one 2 s loop. We never kill it by pid
      * from the app (it runs as root; the stop file is the contract).
      */
     static void stop(Context ctx) {
@@ -160,7 +172,7 @@ final class RevivalWatchdog {
     /**
      * Beat the heartbeat file: epoch-seconds content (script
      * fallback if stat is unavailable) and a fresh mtime (primary).
-     * Called from CacheGuard.beat every 5 s while the service runs.
+     * Called from CacheGuard.beat every 2 s while the service runs.
      */
     static void beatFile(Context ctx) {
         synchronized (BEAT_LOCK) {
@@ -247,7 +259,7 @@ final class RevivalWatchdog {
                 : -1;
         sb.append(ts).append(" I/Watchdog: heartbeatAgeS=").append(ageS)
                 .append(" ownHeartbeatAgeS=").append(wageS)
-                .append(" staleThresholdS=20\n");
+                .append(" staleThresholdS=10\n");
         if (Build.VERSION.SDK_INT >= 31) {
             AlarmManager am = (AlarmManager)
                     ctx.getSystemService(Context.ALARM_SERVICE);
@@ -288,17 +300,25 @@ final class RevivalWatchdog {
 
     private static final String SCRIPT_TEMPLATE = """
             #!/system/bin/sh
-            # ColdTune revival watchdog - generated by the app, do not edit.
-            # Revives only dev.kenjiro.coldtune/.ColdTuneService after an
-            # LMK kill while the Quick Panel and/or Cache Guard is on.
-            # Checks every 5 s; revive attempts are cooled down for 15 s.
-            # Exits when the stop file appears or the enabled file goes
-            # away (panel+guard off). No oom_score_adj changes, ever.
+            # ColdTune revival watchdog v6 - generated by the app, do not edit.
+            # Revives only dev.kenjiro.coldtune/.ColdTuneService after an LMK
+            # kill while the Quick Panel and/or Cache Guard is on. Checks every
+            # 2 s (90% RAM: kills are faster, revival must be too); revive when
+            # the process is gone and heartbeat age >3 s, or heartbeat >8 s;
+            # revive cooldown 8 s. While ColdTune is dead/stale and Cache Guard
+            # was on, a critical root-side cache drop (at most every 10 s) stops
+            # immediate re-kill during revival. An optional getevent watcher
+            # wakes ColdTune on M1/M2 or L3+R3 only while the app is
+            # absent/stale; it never grabs input and does nothing while the app
+            # is alive (accessibility handles the press). Exits on stop file,
+            # enabled file gone, or version change. No oom_score_adj changes,
+            # ever; no other package is started, stopped or killed.
             DIR='__DIR__'
             PKG='dev.kenjiro.coldtune'
             SVC='dev.kenjiro.coldtune/.ColdTuneService'
             ACTION='dev.kenjiro.coldtune.GUARD'
-            VERSION='watchdog-v3'
+            OPEN_ACTION='dev.kenjiro.coldtune.OPEN_PANEL'
+            VERSION='watchdog-v7'
             HEARTBEAT="$DIR/revival-heartbeat"
             ENABLED="$DIR/revival-watchdog.enabled"
             STOPFILE="$DIR/revival-watchdog.stop"
@@ -306,6 +326,13 @@ final class RevivalWatchdog {
             LOG="$DIR/revival-watchdog.log"
             LOCKDIR="$DIR/revival-watchdog.lockdir"
             WBEAT="$DIR/revival-watchdog.beat"
+            GEPIDFILE="$DIR/revival-getevent.pid"
+            GEFIFO="$DIR/revival-getevent.fifo"
+            SHIELD_STATE="$DIR/memory-shield.state"
+            SHIELD_FG="$DIR/memory-shield.foreground"
+            SHIELD_CANDIDATES="$DIR/memory-shield.candidates"
+            SHIELD_WATCHER="$DIR/memory-shield.watcher"
+            SHARED_DROP="$DIR/cache-drop.state"
             umask 022
             log() {
               echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null
@@ -326,31 +353,158 @@ final class RevivalWatchdog {
                 chmod 644 "$LOG" 2>/dev/null
               fi
             }
-            # Single instance: atomic mkdir lock + owner pid + owner
-            # heartbeat. NO flock: flock fd was inherited by child
-            # processes (sleep/am/dumpsys); when the watchdog shell
-            # died, a hung child kept the flock forever, pid file was
-            # cleaned up, and every relaunch exited (Kenjiro report
-            # 2026-12-28 20:00, heartbeat 59 s, no revival). A lock
-            # whose owner is dead, is not this script, or has not
-            # beaten its own heartbeat in 20 s (wedged in am/dumpsys)
-            # is stale: kill the wedged owner if it is this script,
+            proc_alive() {
+              if command -v pidof >/dev/null 2>&1; then
+                pidof "$PKG" >/dev/null 2>&1
+              else
+                run_t 5 ps -A 2>/dev/null | grep -q " $PKG\\$"
+              fi
+            }
+            heartbeat_age() {
+              hnow=$(date +%s)
+              case "$hnow" in ''|*[!0-9]*) hnow=0 ;; esac
+              hmtime=$(stat -c %Y "$HEARTBEAT" 2>/dev/null || echo 0)
+              case "$hmtime" in ''|*[!0-9]*) hmtime=0 ;; esac
+              hage=-1
+              if [ "$hmtime" -gt 0 ] && [ "$hnow" -gt 0 ]; then
+                hage=$((hnow - hmtime))
+              else
+                hbeat=$(cat "$HEARTBEAT" 2>/dev/null)
+                case "$hbeat" in
+                  ''|*[!0-9]*) ;;
+                  *) if [ "$hnow" -gt 0 ]; then hage=$((hnow - hbeat)); fi ;;
+                esac
+              fi
+              if [ "$hage" -lt -1 ]; then hage=0; fi
+              echo "$hage"
+            }
+            force_stopped() {
+              run_t 5 dumpsys package "$PKG" 2>/dev/null | grep -Eq 'User 0:.*stopped=true'
+            }
+            package_gone() {
+              ! run_t 5 pm path "$PKG" >/dev/null 2>&1
+            }
+            # Memory Shield config helpers. Hardcoded sequence: after an
+            # uninstall the app files (including this script file) are
+            # gone, but this running shell still restores from memory.
+            # Only exact ours/partial values are restored; foreign
+            # lmkd_native values are never stomped.
+            dc_val() {
+              run_t 5 device_config get lmkd_native "$1" 2>/dev/null
+            }
+            shield_classify() {
+              SH_UNS=$(dc_val use_new_strategy)
+              SH_CRITICAL=$(dc_val critical)
+              SH_KILL=$(dc_val kill_timeout_ms)
+              SH_P_UNS=$(getprop persist.device_config.lmkd_native.use_new_strategy 2>/dev/null)
+              SH_P_CRITICAL=$(getprop persist.device_config.lmkd_native.critical 2>/dev/null)
+              SH_P_KILL=$(getprop persist.device_config.lmkd_native.kill_timeout_ms 2>/dev/null)
+              sh_ours=0; sh_nulls=0; sh_foreign=0
+              case "$SH_UNS" in false) sh_ours=$((sh_ours+1)) ;; null) sh_nulls=$((sh_nulls+1)) ;; *) sh_foreign=1 ;; esac
+              case "$SH_CRITICAL" in 201) sh_ours=$((sh_ours+1)) ;; null) sh_nulls=$((sh_nulls+1)) ;; *) sh_foreign=1 ;; esac
+              case "$SH_KILL" in 101) sh_ours=$((sh_ours+1)) ;; null) sh_nulls=$((sh_nulls+1)) ;; *) sh_foreign=1 ;; esac
+              case "$SH_P_UNS" in ''|false) ;; *) sh_foreign=1 ;; esac
+              case "$SH_P_CRITICAL" in ''|201) ;; *) sh_foreign=1 ;; esac
+              case "$SH_P_KILL" in ''|101) ;; *) sh_foreign=1 ;; esac
+              if [ "$sh_foreign" = "1" ]; then SHIELD_CLASS=foreign
+              elif [ "$sh_ours" = "3" ]; then SHIELD_CLASS=ours
+              elif [ "$sh_nulls" = "3" ]; then SHIELD_CLASS=null
+              else SHIELD_CLASS=partial; fi
+            }
+            shield_restore() {
+              shield_classify
+              case "$SHIELD_CLASS" in
+                ours|partial)
+                  log "memory shield restore ($1): class=$SHIELD_CLASS values=$SH_UNS/$SH_CRITICAL/$SH_KILL; restoring original lmkd config"
+                  run_t 5 device_config put lmkd_native use_new_strategy true >/dev/null 2>&1
+                  run_t 5 device_config delete lmkd_native use_new_strategy >/dev/null 2>&1
+                  run_t 5 device_config put lmkd_native critical 0 >/dev/null 2>&1
+                  run_t 5 device_config delete lmkd_native critical >/dev/null 2>&1
+                  run_t 5 device_config put lmkd_native kill_timeout_ms 100 >/dev/null 2>&1
+                  run_t 5 device_config delete lmkd_native kill_timeout_ms >/dev/null 2>&1
+                  sleep 1
+                  shield_classify
+                  log "memory shield restore ($1) verified class=$SHIELD_CLASS values=$SH_UNS/$SH_CRITICAL/$SH_KILL"
+                  ;;
+                null)
+                  log "memory shield restore ($1): already null, nothing to restore"
+                  ;;
+                *)
+                  log "memory shield restore ($1) refused: foreign values $SH_UNS/$SH_CRITICAL/$SH_KILL left untouched"
+                  ;;
+              esac
+            }
+            shield_apply() {
+              shield_classify
+              case "$SHIELD_CLASS" in
+                ours)
+                  log "memory shield watchdog verify: already ours critical=201"
+                  ;;
+                null|partial)
+                  log "memory shield watchdog reapply ($1): class=$SHIELD_CLASS values=$SH_UNS/$SH_CRITICAL/$SH_KILL"
+                  run_t 5 device_config put lmkd_native use_new_strategy false >/dev/null 2>&1
+                  run_t 5 device_config put lmkd_native critical 201 >/dev/null 2>&1
+                  run_t 5 device_config put lmkd_native kill_timeout_ms 101 >/dev/null 2>&1
+                  sleep 1
+                  shield_classify
+                  log "memory shield watchdog reapply verified class=$SHIELD_CLASS values=$SH_UNS/$SH_CRITICAL/$SH_KILL"
+                  ;;
+                *)
+                  log "memory shield watchdog reapply refused: foreign values $SH_UNS/$SH_CRITICAL/$SH_KILL"
+                  ;;
+              esac
+            }
+            shield_is_on() {
+              case "$1" in *shield=1*) return 0 ;; esac
+              grep -q 'shield=1' "$SHIELD_STATE" 2>/dev/null
+            }
+            # Shared cache-drop cooldown: in-app Cache Guard and this
+            # watchdog must not double-drop within 20 s (code70).
+            shared_last_drop() {
+              sd=$(awk '{print $1}' "$SHARED_DROP" 2>/dev/null)
+              case "$sd" in ''|*[!0-9]*) sd=0 ;; esac
+              echo "$sd"
+            }
+            mark_shared_drop() {
+              echo "$(date +%s) $1" > "$SHARED_DROP.tmp.$$" 2>/dev/null && mv "$SHARED_DROP.tmp.$$" "$SHARED_DROP" 2>/dev/null
+              chmod 666 "$SHARED_DROP" 2>/dev/null
+            }
+            # Kill recorded getevent watcher children of a previous watchdog
+            # (only pids whose cmdline is getevent or this script), so a wedged
+            # owner's takeover never leaves orphan duplicates acting on M1/M2.
+            kill_recorded_getevent() {
+              for gpid in $(cat "$GEPIDFILE" 2>/dev/null); do
+                case "$gpid" in ''|*[!0-9]*) continue ;; esac
+                [ -d "/proc/$gpid" ] || continue
+                gcmd=$(tr '\\000' ' ' < "/proc/$gpid/cmdline" 2>/dev/null)
+                case "$gcmd" in
+                  *getevent*|*revival-watchdog*)
+                    log "killing stale getevent watcher pid $gpid"
+                    kill -9 "$gpid" 2>/dev/null
+                    ;;
+                esac
+              done
+              rm -f "$GEPIDFILE" "$GEFIFO"
+            }
+            # Single instance: atomic mkdir lock + owner pid + owner heartbeat.
+            # NO flock (fd inherited by hung children blocked every relaunch,
+            # 2026-12-28). Owner dead, not this script, or own heartbeat >10 s
+            # (wedged) is stale: kill wedged owner + its getevent children,
             # then take over.
             owner_alive() {
               old=$(cat "$LOCKDIR/pid" 2>/dev/null)
               case "$old" in ''|*[!0-9]*) return 1 ;; esac
               [ -d "/proc/$old" ] || return 1
-              cmd=$(tr '\000' ' ' < "/proc/$old/cmdline" 2>/dev/null)
+              cmd=$(tr '\\000' ' ' < "/proc/$old/cmdline" 2>/dev/null)
               case "$cmd" in *revival-watchdog*) ;; *) return 1 ;; esac
               wmtime=$(stat -c %Y "$WBEAT" 2>/dev/null || echo 0)
               case "$wmtime" in ''|*[!0-9]*) wmtime=0 ;; esac
               wnow=$(date +%s)
-              if [ "$wmtime" -gt 0 ] && [ $((wnow - wmtime)) -le 20 ]; then
+              if [ "$wmtime" -gt 0 ] && [ $((wnow - wmtime)) -le 10 ]; then
                 return 0
               fi
-              # Wedged owner: heartbeat stale. Kill it (only ever a
-              # process whose cmdline is this watchdog script).
               log "watchdog owner pid $old wedged (own heartbeat $((wnow - wmtime))s old); killing for takeover"
+              kill_recorded_getevent
               kill -9 "$old" 2>/dev/null
               return 1
             }
@@ -361,6 +515,7 @@ final class RevivalWatchdog {
                 exit 0
               fi
               log "reclaiming stale watchdog lock (old pid ${old:-none})"
+              kill_recorded_getevent
               rm -rf "$LOCKDIR"
               tries=$((tries + 1))
               if [ "$tries" -gt 3 ]; then
@@ -371,7 +526,12 @@ final class RevivalWatchdog {
             echo $$ > "$LOCKDIR/pid" 2>/dev/null
             echo $$ > "$PIDFILE" 2>/dev/null
             chmod 644 "$PIDFILE" "$LOG" 2>/dev/null
+            GE_PID=''
+            GE_LOOP_PID=''
             cleanup() {
+              if [ -n "$GE_LOOP_PID" ]; then kill "$GE_LOOP_PID" 2>/dev/null; fi
+              if [ -n "$GE_PID" ]; then kill "$GE_PID" 2>/dev/null; fi
+              rm -f "$GEPIDFILE" "$GEFIFO"
               if [ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ]; then
                 rm -f "$PIDFILE"
               fi
@@ -383,60 +543,364 @@ final class RevivalWatchdog {
             echo "$(date +%s)" > "$WBEAT" 2>/dev/null
             chmod 644 "$WBEAT" 2>/dev/null
             log "watchdog started pid=$$ version=$VERSION"
+
+            # Panel wake-on-press: getevent as root, read-only (no grab, the
+            # game/accessibility still see every event). Acts only while
+            # ColdTune is absent or heartbeat stale >3 s, debounced 3 s, and
+            # only when the panel is enabled. While the app is alive this does
+            # nothing, so no duplicate panel toggles.
+            getevent_loop() {
+              last_press=0
+              l3_down=0
+              r3_down=0
+              combo_latched=0
+              while IFS= read -r line <&3; do
+                key=''
+                need=''
+                case "$line" in
+                  *BTN_THUMBL*UP*|*' 013d 00000000'*)
+                    l3_down=0
+                    if [ "$l3_down" = "0" ] && [ "$r3_down" = "0" ]; then combo_latched=0; fi
+                    continue ;;
+                  *BTN_THUMBR*UP*|*' 013e 00000000'*)
+                    r3_down=0
+                    if [ "$l3_down" = "0" ] && [ "$r3_down" = "0" ]; then combo_latched=0; fi
+                    continue ;;
+                  *BTN_Z*DOWN*|*' 0135 00000001'*) key='M1/BTN_Z'; need='trigm=1' ;;
+                  *BTN_C*DOWN*|*' 0132 00000001'*) key='M2/BTN_C'; need='trigm=1' ;;
+                  *BTN_THUMBL*DOWN*|*' 013d 00000001'*)
+                    l3_down=1
+                    if [ "$r3_down" = "1" ] && [ "$combo_latched" = "0" ]; then
+                      combo_latched=1; key='L3+R3/BTN_THUMBL+BTN_THUMBR'; need='trigs=1'
+                    else
+                      continue
+                    fi ;;
+                  *BTN_THUMBR*DOWN*|*' 013e 00000001'*)
+                    r3_down=1
+                    if [ "$l3_down" = "1" ] && [ "$combo_latched" = "0" ]; then
+                      combo_latched=1; key='L3+R3/BTN_THUMBL+BTN_THUMBR'; need='trigs=1'
+                    else
+                      continue
+                    fi ;;
+                  *) continue ;;
+                esac
+                pnow=$(date +%s)
+                case "$pnow" in ''|*[!0-9]*) pnow=0 ;; esac
+                if [ $((pnow - last_press)) -lt 3 ]; then
+                  log "getevent $key ignored (debounce)"
+                  continue
+                fi
+                last_press=$pnow
+                genabled=$(cat "$ENABLED" 2>/dev/null)
+                case "$genabled" in
+                  "$VERSION"*panel=1*"$need"*) ;;
+                  *)
+                    log "getevent $key ignored (panel/trigger not enabled or version changed)"
+                    continue
+                    ;;
+                esac
+                if [ -f "$STOPFILE" ]; then
+                  log "getevent $key ignored (stop file)"
+                  continue
+                fi
+                gage=$(heartbeat_age)
+                if proc_alive && [ "$gage" -ge 0 ] && [ "$gage" -le 3 ]; then
+                  log "getevent $key ignored (app alive, heartbeat ${gage}s; accessibility handles press)"
+                  continue
+                fi
+                if force_stopped; then
+                  log "getevent $key ignored (package force-stopped by user)"
+                  continue
+                fi
+                log "getevent $key wake press: app absent/stale (heartbeat ${gage}s); am start-foreground-service OPEN_PANEL"
+                run_t 10 am start-foreground-service -a "$OPEN_ACTION" -n "$SVC" >> "$LOG" 2>&1
+                log "getevent OPEN_PANEL am exit=$? (124=timeout)"
+              done 3<"$GEFIFO"
+              log "getevent watcher loop exited"
+            }
+            kill_recorded_getevent
+            if command -v getevent >/dev/null 2>&1; then
+              if mkfifo "$GEFIFO" 2>/dev/null; then
+                chmod 644 "$GEFIFO" 2>/dev/null
+                getevent -l > "$GEFIFO" 2>/dev/null &
+                GE_PID=$!
+                getevent_loop &
+                GE_LOOP_PID=$!
+                echo "$GE_LOOP_PID $GE_PID" > "$GEPIDFILE" 2>/dev/null
+                chmod 644 "$GEPIDFILE" 2>/dev/null
+                log "getevent watcher started loopPid=$GE_LOOP_PID geteventPid=$GE_PID (M1=BTN_Z/0135 M2=BTN_C/0132 L3=BTN_THUMBL/013d R3=BTN_THUMBR/013e, wake only while app absent/stale)"
+              else
+                log "getevent watcher unavailable (mkfifo failed); watchdog revival still works"
+              fi
+            else
+              log "getevent watcher unavailable (getevent not found); watchdog revival still works"
+            fi
+
+            # Root-side critical cache guard: only while ColdTune is dead/stale
+            # (in-app Cache Guard owns it while alive, never fight it) and only
+            # when guard=1. Stops the revive -> instant re-kill loop at 90% RAM.
+            last_root_drop=0
+            root_cache_guard() {
+              rnow=$1; rproc=$2; rage=$3; renabled=$4
+              case "$renabled" in *guard=1*) ;; *) return ;; esac
+              if [ "$rproc" -eq 1 ] && [ "$rage" -ge 0 ] && [ "$rage" -le 3 ]; then
+                return
+              fi
+              if [ $((rnow - last_root_drop)) -lt 20 ]; then return; fi
+              if [ $((rnow - $(shared_last_drop))) -lt 20 ]; then return; fi
+              free_kb=0; cached_kb=0
+              while read -r mk mv mrest; do
+                case "$mk" in
+                  MemFree:) free_kb=$mv ;;
+                  Cached:) cached_kb=$mv; break ;;
+                esac
+              done < /proc/meminfo
+              case "$free_kb" in ''|*[!0-9]*) free_kb=0 ;; esac
+              case "$cached_kb" in ''|*[!0-9]*) cached_kb=0 ;; esac
+              fire=0
+              if [ "$free_kb" -lt 163840 ] && [ "$cached_kb" -gt 262144 ]; then fire=1; fi
+              if [ "$free_kb" -lt 98304 ] && [ "$cached_kb" -gt 131072 ]; then fire=1; fi
+              if [ "$fire" -eq 0 ]; then return; fi
+              last_root_drop=$rnow
+              mark_shared_drop root-cache-guard
+              log "root cache guard: free=$((free_kb / 1024))MB cached=$((cached_kb / 1024))MB while app dead/stale; dropping clean file cache"
+              echo 1 > /proc/sys/vm/drop_caches 2>/dev/null
+              free2_kb=0; cached2_kb=0
+              while read -r mk mv mrest; do
+                case "$mk" in
+                  MemFree:) free2_kb=$mv ;;
+                  Cached:) cached2_kb=$mv; break ;;
+                esac
+              done < /proc/meminfo
+              case "$free2_kb" in ''|*[!0-9]*) free2_kb=0 ;; esac
+              case "$cached2_kb" in ''|*[!0-9]*) cached2_kb=0 ;; esac
+              log "root cache guard after: free=$((free2_kb / 1024))MB cached=$((cached2_kb / 1024))MB"
+            }
+
+            # Memory Shield root watcher: safety net outside the app
+            # process while critical=201 protects game+ColdTune.
+            # Graduated and conservative: cache first, then close
+            # eligible background user apps (adj>=201, largest RSS
+            # first) only with a fresh known foreground game. Never
+            # the foreground game, never ColdTune, never system apps
+            # (candidate list is built by the app from PackageManager).
+            shield_low_count=0
+            shield_actions=0
+            # Persist action count across watchdog restarts.
+            prev_actions=$(sed -n 's/.*actions=\\([0-9][0-9]*\\).*/\\1/p' "$SHIELD_WATCHER" 2>/dev/null | head -n 1)
+            case "$prev_actions" in ''|*[!0-9]*) ;; *) shield_actions=$prev_actions ;; esac
+            shield_last_close=0
+            shield_last_critical_close=0
+            shield_last_drop=0
+            shield_record() {
+              echo "actions=$shield_actions last=$1 epoch=$(date +%s) availMb=$2" > "$SHIELD_WATCHER.tmp.$$" 2>/dev/null && mv "$SHIELD_WATCHER.tmp.$$" "$SHIELD_WATCHER" 2>/dev/null
+              chmod 666 "$SHIELD_WATCHER" 2>/dev/null
+            }
+            shield_drop_cache() {
+              # $1 now $2 avail_kb $3 cached_kb $4 reason
+              # Gentle watcher drops spaced 60 s; critical avail
+              # (<256 MB) 20 s; never within 20 s of any other drop.
+              if [ "$2" -lt 262144 ]; then min_gap=20; else min_gap=60; fi
+              if [ $(($1 - shield_last_drop)) -lt "$min_gap" ]; then return; fi
+              if [ $(($1 - last_root_drop)) -lt 20 ]; then return; fi
+              if [ $(($1 - $(shared_last_drop))) -lt 20 ]; then return; fi
+              shield_last_drop=$1
+              last_root_drop=$1
+              mark_shared_drop "shield-watcher-$4"
+              shield_actions=$((shield_actions + 1))
+              log "memory shield watcher: avail=$(($2 / 1024))MB cached=$(($3 / 1024))MB ($4); dropping clean file cache"
+              echo 1 > /proc/sys/vm/drop_caches 2>/dev/null
+              shield_record "cache-drop-$4" $(($2 / 1024))
+            }
+            shield_close_background() {
+              # $1 limit $2 avail_kb $3 reason
+              limit=$1; avail_kb=$2; reason=$3
+              fg_line=$(cat "$SHIELD_FG" 2>/dev/null)
+              fg_pkg=$(echo "$fg_line" | awk '{print $1}')
+              fg_epoch=$(echo "$fg_line" | awk '{print $2}')
+              fg_mtime=$(stat -c %Y "$SHIELD_FG" 2>/dev/null || echo 0)
+              case "$fg_epoch" in ''|*[!0-9]*) fg_epoch=0 ;; esac
+              case "$fg_mtime" in ''|*[!0-9]*) fg_mtime=0 ;; esac
+              fg_ref=$fg_epoch
+              if [ "$fg_mtime" -gt "$fg_ref" ]; then fg_ref=$fg_mtime; fi
+              fg_now=$(date +%s)
+              case "$fg_pkg" in
+                ''|dev.kenjiro.coldtune|android|com.android.systemui|com.android.launcher3|*[!A-Za-z0-9_.]*)
+                  log "memory shield watcher: avail=$((avail_kb / 1024))MB ($reason) foreground unknown; cache only, no app closing"
+                  return
+                  ;;
+                *.*) ;;
+                *)
+                  log "memory shield watcher: avail=$((avail_kb / 1024))MB ($reason) foreground unknown; cache only, no app closing"
+                  return
+                  ;;
+              esac
+              if [ "$fg_ref" -le 0 ] || [ $((fg_now - fg_ref)) -gt 30 ]; then
+                log "memory shield watcher: avail=$((avail_kb / 1024))MB ($reason) foreground $fg_pkg stale $((fg_now - fg_ref))s; cache only, no app closing"
+                return
+              fi
+              cand_tmp="$DIR/memory-shield.candidates.tmp.$$"
+              : > "$cand_tmp" 2>/dev/null || return
+              while IFS= read -r cand_pkg; do
+                case "$cand_pkg" in
+                  ''|dev.kenjiro.coldtune|android|com.android.systemui|com.android.launcher3) continue ;;
+                  "$fg_pkg") continue ;;
+                esac
+                cand_pid=$(pidof "$cand_pkg" 2>/dev/null | awk '{print $1}')
+                case "$cand_pid" in ''|*[!0-9]*) continue ;; esac
+                cand_adj=$(cat "/proc/$cand_pid/oom_score_adj" 2>/dev/null)
+                case "$cand_adj" in ''|*[!0-9-]*) continue ;; esac
+                if [ "$cand_adj" -lt 201 ]; then continue; fi
+                cand_rss=$(awk '/^VmRSS:/{print $2}' "/proc/$cand_pid/status" 2>/dev/null)
+                case "$cand_rss" in ''|*[!0-9]*) cand_rss=0 ;; esac
+                echo "$cand_rss $cand_pkg $cand_adj $cand_pid" >> "$cand_tmp"
+              done < "$SHIELD_CANDIDATES"
+              closed=0
+              sort -nr "$cand_tmp" 2>/dev/null | head -n "$limit" > "$cand_tmp.top" 2>/dev/null
+              while read -r c_rss c_pkg c_adj c_pid; do
+                # Re-check foreground + adj at action time.
+                now_fg=$(awk '{print $1}' "$SHIELD_FG" 2>/dev/null)
+                if [ "$c_pkg" = "$now_fg" ] || [ "$c_pkg" = "$PKG" ]; then
+                  log "memory shield watcher: skip $c_pkg (foreground/ColdTune at action time)"
+                  continue
+                fi
+                now_adj=$(cat "/proc/$c_pid/oom_score_adj" 2>/dev/null)
+                case "$now_adj" in ''|*[!0-9-]*) continue ;; esac
+                if [ "$now_adj" -lt 201 ]; then
+                  log "memory shield watcher: skip $c_pkg adj=$now_adj (<201 at action time)"
+                  continue
+                fi
+                log "memory shield watcher: closing background $c_pkg adj=$now_adj rss=$((c_rss / 1024))MB avail=$((avail_kb / 1024))MB ($reason), keeping foreground $fg_pkg"
+                run_t 10 am force-stop "$c_pkg" >/dev/null 2>&1
+                log "memory shield watcher: force-stop $c_pkg exit=$?"
+                closed=$((closed + 1))
+              done < "$cand_tmp.top"
+              rm -f "$cand_tmp" "$cand_tmp.top"
+              if [ "$closed" -gt 0 ]; then
+                shield_actions=$((shield_actions + closed))
+                shield_record "close-background-$reason-closed$closed" $((avail_kb / 1024))
+              fi
+            }
+            shield_watcher() {
+              # $1 now $2 enabled-content
+              if ! shield_is_on "$2"; then
+                shield_low_count=0
+                return
+              fi
+              avail_kb=0; free_kb=0; cached_kb=0; swap_free_kb=0; swap_total_kb=0
+              while read -r mk mv mrest; do
+                case "$mk" in
+                  MemAvailable:) avail_kb=$mv ;;
+                  MemFree:) free_kb=$mv ;;
+                  Cached:) cached_kb=$mv ;;
+                  SwapTotal:) swap_total_kb=$mv ;;
+                  SwapFree:) swap_free_kb=$mv ;;
+                esac
+              done < /proc/meminfo
+              case "$avail_kb" in ''|*[!0-9]*) avail_kb=0 ;; esac
+              case "$cached_kb" in ''|*[!0-9]*) cached_kb=0 ;; esac
+              if [ "$avail_kb" -lt 524288 ]; then
+                shield_low_count=$((shield_low_count + 1))
+              else
+                shield_low_count=0
+              fi
+              if [ "$shield_low_count" -ge 2 ] && [ "$cached_kb" -gt 262144 ]; then
+                shield_drop_cache "$1" "$avail_kb" "$cached_kb" "avail-below-512MB-sustained"
+              fi
+              if [ "$avail_kb" -lt 131072 ]; then
+                if [ "$cached_kb" -gt 131072 ]; then
+                  shield_drop_cache "$1" "$avail_kb" "$cached_kb" "avail-below-128MB"
+                fi
+                if [ $(($1 - shield_last_critical_close)) -ge 10 ]; then
+                  shield_last_critical_close=$1
+                  shield_last_close=$1
+                  shield_close_background 5 "$avail_kb" "avail-below-128MB"
+                fi
+              elif [ "$avail_kb" -lt 262144 ]; then
+                if [ $(($1 - shield_last_close)) -ge 15 ]; then
+                  shield_last_close=$1
+                  shield_close_background 2 "$avail_kb" "avail-below-256MB"
+                fi
+              fi
+            }
+
             last_revive=0
             attempts=0
+            loop_count=0
             while true; do
+              loop_count=$((loop_count + 1))
               if [ -f "$STOPFILE" ]; then
-                log "stop file present (panel+guard off); exiting"
+                # All survival features off. If a shield config is
+                # still ours (state file off / leftover), restore it
+                # before exiting; foreign values are left alone.
+                if ! shield_is_on ""; then
+                  shield_restore "stop-file"
+                fi
+                log "stop file present (panel+guard+shield off); exiting"
                 break
               fi
               enabled=$(cat "$ENABLED" 2>/dev/null)
               case "$enabled" in
                 "$VERSION"*) ;;
                 '')
-                  log "enabled file gone (panel+guard off); exiting"
+                  # Enabled file gone: features off, data cleared, or
+                  # uninstall deleted the files dir. Restore an owned
+                  # shield config from this in-memory script, then exit.
+                  shield_restore "enabled-gone"
+                  log "enabled file gone (off/data-gone/uninstall); exiting"
                   break
                   ;;
                 *)
-                  log "enabled file version changed; exiting for relaunch"
+                  log "enabled file version changed; exiting for relaunch (shield config left for new watchdog)"
                   break
                   ;;
               esac
               now=$(date +%s)
               case "$now" in ''|*[!0-9]*) now=0 ;; esac
-              mtime=$(stat -c %Y "$HEARTBEAT" 2>/dev/null || echo 0)
-              case "$mtime" in ''|*[!0-9]*) mtime=0 ;; esac
-              age=-1
-              if [ "$mtime" -gt 0 ] && [ "$now" -gt 0 ]; then
-                age=$((now - mtime))
-              else
-                beat=$(cat "$HEARTBEAT" 2>/dev/null)
-                case "$beat" in
-                  ''|*[!0-9]*) ;;
-                  *) if [ "$now" -gt 0 ]; then age=$((now - beat)); fi ;;
-                esac
+              # Periodic package checks (every ~10 s): uninstall and
+              # force-stop must restore the shield without reviving.
+              if [ $((loop_count % 5)) -eq 1 ]; then
+                if package_gone; then
+                  shield_restore "package-uninstalled"
+                  log "package uninstalled/data gone; shield restored if ours, watchdog exiting"
+                  break
+                fi
+                if shield_is_on "$enabled" && force_stopped; then
+                  shield_restore "package-force-stopped"
+                  log "package force-stopped with Memory Shield on; shield restored, watchdog exiting (open ColdTune to re-arm)"
+                  break
+                fi
               fi
-              if [ "$age" -lt -1 ]; then age=0; fi
+              # Periodic shield reconcile (every ~30 s): on = verify/
+              # reapply missing config; off with owned leftover =
+              # restore. Foreign values are only logged, never stomped.
+              if [ $((loop_count % 15)) -eq 2 ]; then
+                if shield_is_on "$enabled"; then
+                  shield_apply "watchdog-periodic"
+                elif grep -q 'owned=1' "$SHIELD_STATE" 2>/dev/null; then
+                  shield_restore "state-off-owned"
+                fi
+              fi
+              age=$(heartbeat_age)
               proc=0
-              if command -v pidof >/dev/null 2>&1; then
-                pidof "$PKG" >/dev/null 2>&1 && proc=1
-              else
-                run_t 5 ps -A 2>/dev/null | grep -q " $PKG\\$" && proc=1
-              fi
+              proc_alive && proc=1
+              shield_watcher "$now" "$enabled"
+              root_cache_guard "$now" "$proc" "$age" "$enabled"
               dead=0
               why=''
-              if [ "$age" -ge 0 ] && [ "$proc" -eq 0 ] && [ "$age" -gt 6 ]; then
+              if [ "$age" -ge 0 ] && [ "$proc" -eq 0 ] && [ "$age" -gt 3 ]; then
                 dead=1
                 why="process gone, heartbeat ${age}s old"
               fi
-              if [ "$age" -gt 15 ]; then
+              if [ "$age" -gt 8 ]; then
                 dead=1
                 why="heartbeat ${age}s old, process=$proc"
               fi
-              if [ "$dead" -eq 1 ] && [ $((now - last_revive)) -ge 15 ]; then
-                # Respect the user: never revive a force-stopped app.
-                # Fail open if dumpsys output looks different.
-                if run_t 5 dumpsys package "$PKG" 2>/dev/null | grep -Eq 'User 0:.*stopped=true'; then
+              if [ "$dead" -eq 1 ] && [ $((now - last_revive)) -ge 8 ]; then
+                if force_stopped; then
+                  if shield_is_on "$enabled"; then
+                    shield_restore "package-force-stopped"
+                  fi
                   log "package force-stopped by user; watchdog exiting (open ColdTune to re-arm)"
                   break
                 fi
@@ -449,7 +913,7 @@ final class RevivalWatchdog {
               echo "$(date +%s)" > "$WBEAT" 2>/dev/null
               log "check proc=$proc age=${age}s dead=$dead attempts=$attempts"
               cap_log
-              sleep 5
+              sleep 2
             done
             log "watchdog exiting pid=$$ attempts=$attempts"
             exit 0

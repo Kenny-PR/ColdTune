@@ -44,9 +44,22 @@ import java.util.regex.Pattern;
  * Late = interval > target period + half a vsync (relative to the
  * Auto target, not a fixed 25 ms).
  *
- * Stale: if no new presents arrive for > 1.5 s the reading drops to
- * "--" (fps = -1). A brief hold (<= 1.5 s) covers menu pauses, but a
- * value can never stay stuck on screen.
+ * Display validity is separate from Auto validity (code78,
+ * Minecraft Dungeons log: 144 ghost + 118 stale of 324 samples,
+ * HUD blank in game, touch/exit/panel revived it). The HUD/panel
+ * display any credible presenting signal: a ghost latency/global
+ * window still displays its computed FPS (clamped to refresh),
+ * and the last displayed value holds 5 s while re-probing;
+ * "--" only after 5 s with no credible frames. Auto validity
+ * (autoValid) stays strict: ghost/display-fallback/hold samples
+ * are ghost=true, autoValid=false, and Auto holds, never decides
+ * or climbs on them. Panel and HUD read the same snapshot, so
+ * opening the panel cannot change display validity.
+ *
+ * Limitation: the global TimeStats histogram is whole-screen; it
+ * cannot exclude ColdTune HUD/panel, system bars or touch/pointer
+ * layers. That is why it is display-only fallback evidence and
+ * never Auto evidence.
  *
  * Fallback: if --latency yields no usable timestamps at all, the
  * global TimeStats presentToPresent histogram (dump+clear per
@@ -95,11 +108,18 @@ public class FpsMeter {
         public double refreshHz = 120.0;
         public String signal = "none"; // latency | timestats-global | none
         public String diag = "";
+        /** What HUD/panel show; >0 even on ghost fallback/hold. */
+        public double displayFps = -1;
+        /** Strict gameplay evidence for Auto; false on fallback/hold. */
+        public boolean autoValid = false;
+        public long wallAtMs = 0;
     }
 
     /** Result of reducing present timestamps to FPS/late. */
     static class Calc {
         double rawFps = -1, fps = -1, avgMs = -1, latePct = 0;
+        /** Credible presenting FPS for display even when ghost. */
+        double displayFps = -1;
         double p50 = -1, p90 = -1, p99 = -1, spanMs = 0;
         long frames = 0;
         int activeIntervals = 0, idleIntervals = 0, lateIntervals = 0;
@@ -108,6 +128,16 @@ public class FpsMeter {
 
     private static final long WINDOW_NS = 2_000_000_000L;
     private static final long STALE_MS = 1500L;
+    /** Display hold: last displayed FPS stays up to 5 s while the
+     *  layer is re-probed (ghost=true, autoValid=false). */
+    private static final long HOLD_MS = 5000L;
+    /** Re-probe every candidate at least this often, even while the
+     *  locked layer looks valid: a touch-only UI layer can look
+     *  alive on touch and then go silent while the real game
+     *  surface presents underneath (Minecraft Dungeons, code76). */
+    private static final long REPROBE_MS = 4000L;
+    /** Locked layer silent this long -> probe all next sample. */
+    private static final long LAYER_QUIET_MS = 800L;
     private static final double IDLE_MS = 100.0;
 
     private final Context ctx;
@@ -134,12 +164,19 @@ public class FpsMeter {
     // of waiting out the old 5 s probe throttle.
     private int invalidStreak = 0;
     private boolean forceProbeAll = false;
+    private String lastProbeReason = "start";
+    private long lastSampleAtMs = 0;
 
     // Last good reading, held only briefly (<= STALE_MS).
     private double lastGoodFps = -1, lastGoodRaw = -1, lastGoodLate = 0;
     private double lastGoodAvgMs = -1;
     private long lastGoodAtMs = 0;
     private String lastGoodLayer = "";
+    private double lastDisplayFps = -1;
+    private long lastDisplayAtMs = 0;
+    private boolean probing = false;
+    private String lastCandidateDiag = "none";
+    private List<String> excludedLayers = new ArrayList<>();
 
     // Session stats
     private double minFps = -1, maxFps = -1, sumFps = 0;
@@ -204,6 +241,8 @@ public class FpsMeter {
         invalidStreak = 0;
         forceProbeAll = false;
         lastGoodFps = -1; lastGoodAtMs = 0; lastGoodLayer = "";
+        lastDisplayFps = -1; lastDisplayAtMs = 0; probing = false;
+        lastCandidateDiag = "none"; excludedLayers = new ArrayList<>();
         minFps = maxFps = -1; sumFps = 0; fpsSamples = 0;
         minRawFps = maxRawFps = -1; sumRawFps = 0; rawSamples = 0;
         ghostSamples = 0; staleSamples = 0; layerSwitches = 0;
@@ -257,21 +296,37 @@ public class FpsMeter {
             return empty;
         }
         if (now - snap.atMs > 2500L) {
+            // Sampler stalled (slow dumpsys under RAM pressure):
+            // hold the last valid value for display up to HOLD_MS
+            // (ghost=true keeps Auto from deciding on it), then
+            // blank. Never blank a presenting game at 1.5-2 s.
             Snapshot stale = new Snapshot();
             stale.atMs = now;
-            stale.stale = true;
             stale.ghost = true;
             stale.signal = snap.signal;
             stale.refreshHz = snap.refreshHz;
-            stale.diag = "FPSdiag signal=" + snap.signal
-                    + " layer=" + shortName(lastMainName)
-                    + " frames=0 spanMs=0 raw=-1 fps=-1 late=-1"
-                    + " verdict=stale-sampler";
+            double shown = snap.displayFps > 0 ? snap.displayFps
+                    : snap.main != null ? snap.main.fps : -1;
+            boolean hold = shown > 0 && now - snap.atMs <= HOLD_MS;
+            stale.stale = !hold;
+            stale.displayFps = hold ? shown : -1;
+            stale.autoValid = false;
+            stale.wallAtMs = System.currentTimeMillis();
             LayerWindow w = new LayerWindow();
             w.name = lastMainName;
-            w.fps = -1;
+            w.fps = hold ? shown : -1;
+            w.avgMs = hold && snap.main != null ? snap.main.avgMs : -1;
             w.ghost = true;
             stale.main = w;
+            stale.diag = "FPSdiag signal=" + snap.signal
+                    + " layer=" + lastMainName
+                    + " fg=" + foregroundPkg
+                    + " frames=0 spanMs=0 raw=-1 fps=" + w.fps
+                    + " displayed=" + stale.displayFps
+                    + " autoValid=false late=-1 verdict="
+                    + (hold ? "sampler-hold" : "stale-sampler")
+                    + " staleAgeMs=" + (now - snap.atMs)
+                    + " consumers=" + consumerSummary();
             return stale;
         }
         return snap;
@@ -373,7 +428,9 @@ public class FpsMeter {
         // moment the real game surface presents again; until then
         // display the global TimeStats FPS rather than "--".
         fallbackSamples++;
+        probing = true;
         Snapshot probe = sampleLatency(new Snapshot());
+        probing = false;
         if (probe != null && isValid(probe)) {
             useFallback = false;
             invalidStreak = 0;
@@ -382,6 +439,8 @@ public class FpsMeter {
             log("signal switch timestats-global -> latency layer="
                     + currentLayer);
             probe.refreshHz = snap.refreshHz;
+            probe.diag = diagLine(probe, "ok");
+            pushDiag(probe.diag);
             return finish(probe);
         }
         forceProbeAll = true;
@@ -423,11 +482,17 @@ public class FpsMeter {
         // the presenting surface under the same package, and the
         // old 5 s throttle + cached candidate list left the meter
         // pinned to a dead menu layer showing "--".
+        boolean quiet = lastAdvanceUptimeMs > 0
+                && now - lastAdvanceUptimeMs > LAYER_QUIET_MS;
+        boolean periodic = lastProbeAllMs == 0
+                || now - lastProbeAllMs >= REPROBE_MS;
         boolean needProbeAll = forceProbeAll
                 || currentLayer.isEmpty()
-                || candidates.isEmpty()
-                || (lastAdvanceUptimeMs > 0
-                    && now - lastAdvanceUptimeMs > STALE_MS);
+                || candidates.isEmpty() || quiet || periodic;
+        lastProbeReason = forceProbeAll ? "forced"
+                : currentLayer.isEmpty() ? "no-layer"
+                : candidates.isEmpty() ? "no-candidates"
+                : quiet ? "layer-quiet" : periodic ? "periodic" : "locked";
         if (needProbeAll) {
             List<String> previous = candidates;
             if (!refreshCandidates() && previous.isEmpty()) {
@@ -462,6 +527,7 @@ public class FpsMeter {
             return staleSnapshot(snap, "latency", "empty");
         }
         latencyEmptyStreak = 0;
+        if (needProbeAll) lastCandidateDiag = candidateDiag(byLayer);
 
         String chosen;
         List<Long> chosenPresents;
@@ -559,32 +625,47 @@ public class FpsMeter {
         lastMainName = layer;
         lastSignal = signal;
 
+        snap.wallAtMs = System.currentTimeMillis();
         if (calc.ghost || calc.fps <= 0) {
             forceProbeAll = true;
-            // Idle/menu window: hold the last good value only
-            // briefly, then drop to "--". Never stuck.
-            ghostSamples++;
+            // Display fallback: a ghost window with credible
+            // presenting frames still displays its FPS. Auto
+            // validity stays false; Auto holds on this sample.
+            if (!probing) ghostSamples++;
             snap.ghost = true;
-            if (lastGoodFps > 0 && snap.atMs - lastGoodAtMs <= STALE_MS
-                    && layer.equals(lastGoodLayer)) {
-                w.fps = lastGoodFps;
-                w.avgMs = lastGoodAvgMs;
-                w.latePct = lastGoodLate;
-                snap.smoothedFps = lastGoodFps;
-                snap.diag = diagLine(snap, "ghost-hold");
+            snap.autoValid = false;
+            if (calc.displayFps > 0) {
+                w.fps = calc.displayFps;
+                snap.displayFps = calc.displayFps;
+                snap.smoothedFps = calc.displayFps;
+                snap.stale = false;
+                lastDisplayFps = calc.displayFps;
+                lastDisplayAtMs = snap.atMs;
+                snap.diag = diagLine(snap, "ghost-display-fallback");
+            } else if (lastDisplayFps > 0
+                    && snap.atMs - lastDisplayAtMs <= HOLD_MS) {
+                w.fps = lastDisplayFps;
+                snap.displayFps = lastDisplayFps;
+                snap.smoothedFps = lastDisplayFps;
+                snap.stale = false;
+                snap.diag = diagLine(snap, "ghost-display-hold");
             } else {
                 snap.stale = true;
                 w.fps = -1;
+                snap.displayFps = -1;
                 snap.smoothedFps = -1;
                 snap.diag = diagLine(snap, "ghost-stale");
             }
-            pushDiag(snap.diag);
+            if (!probing) pushDiag(snap.diag);
             return snap;
         }
 
         w.fps = calc.fps;
+        snap.displayFps = calc.fps;
+        snap.autoValid = true;
         snap.smoothedFps = calc.fps;
         snap.ghost = false;
+        snap.stale = false;
         if ("latency".equals(signal)) forceProbeAll = false;
         lastGoodFps = calc.fps;
         lastGoodRaw = calc.rawFps;
@@ -592,8 +673,10 @@ public class FpsMeter {
         lastGoodAvgMs = calc.avgMs;
         lastGoodAtMs = snap.atMs;
         lastGoodLayer = layer;
+        lastDisplayFps = calc.fps;
+        lastDisplayAtMs = snap.atMs;
         snap.diag = diagLine(snap, "ok");
-        pushDiag(snap.diag);
+        if (!probing) pushDiag(snap.diag);
         return snap;
     }
 
@@ -601,22 +684,30 @@ public class FpsMeter {
         if ("latency".equals(signal)) forceProbeAll = true;
         if (snap.atMs == 0) snap.atMs = SystemClock.uptimeMillis();
         snap.signal = signal;
-        snap.stale = true;
         snap.ghost = true;
+        snap.autoValid = false;
+        snap.wallAtMs = System.currentTimeMillis();
         snap.rawFps = -1;
-        snap.smoothedFps = -1;
         snap.frames = 0;
         snap.windowMs = 0;
+        // Display hold: stale evidence must not blank a presenting
+        // game instantly (the code77 blank path). Hold the last
+        // displayed FPS 5 s while re-probing; Auto ignores it.
+        boolean hold = lastDisplayFps > 0
+                && snap.atMs - lastDisplayAtMs <= HOLD_MS;
+        snap.stale = !hold;
+        snap.displayFps = hold ? lastDisplayFps : -1;
+        snap.smoothedFps = snap.displayFps;
         LayerWindow w = new LayerWindow();
         w.name = currentLayer.isEmpty() ? lastMainName : currentLayer;
-        w.fps = -1;
+        w.fps = snap.displayFps;
         w.rawFps = -1;
         w.avgMs = -1;
         w.ghost = true;
         snap.main = w;
         lastSignal = signal;
-        snap.diag = diagLine(snap, verdict);
-        pushDiag(snap.diag);
+        snap.diag = diagLine(snap, hold ? verdict + "-display-hold" : verdict);
+        if (!probing) pushDiag(snap.diag);
         return snap;
     }
 
@@ -641,20 +732,73 @@ public class FpsMeter {
 
     private String diagLine(Snapshot snap, String verdict) {
         LayerWindow w = snap.main;
+        long staleAge = lastAdvanceUptimeMs > 0
+                ? Math.max(0, snap.atMs - lastAdvanceUptimeMs) : -1;
+        String ts = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS",
+                Locale.US).format(new Date(snap.wallAtMs > 0
+                        ? snap.wallAtMs : System.currentTimeMillis()));
         return String.format(Locale.US,
-                "FPSdiag signal=%s layer=%s frames=%d spanMs=%.0f raw=%.1f "
-                        + "fps=%.1f late=%.1f%% target=%d refresh=%.0f verdict=%s",
-                snap.signal,
-                w == null ? "?" : shortName(w.name),
+                "%s FPSdiag signal=%s layer=%s fg=%s frames=%d spanMs=%.0f "
+                        + "raw=%.1f fps=%.1f displayed=%.1f autoValid=%s "
+                        + "late=%.1f%% target=%d refresh=%.0f verdict=%s "
+                        + "consumers=%s staleAgeMs=%d reprobe=%s "
+                        + "candidates=[%s]",
+                ts, snap.signal,
+                w == null ? "?" : w.name,
+                foregroundPkg.isEmpty() ? "?" : foregroundPkg,
                 snap.frames, snap.windowMs, snap.rawFps,
                 w == null ? -1 : w.fps,
+                snap.displayFps, snap.autoValid,
                 w == null ? -1 : w.latePct,
-                targetFps(), snap.refreshHz, verdict);
+                targetFps(), snap.refreshHz, verdict,
+                consumerSummary(), staleAge, lastProbeReason,
+                lastCandidateDiag);
+    }
+
+    /** Top probed candidates (full names, presents, score) plus
+     *  top excluded layers with reasons, for every re-probe. */
+    private String candidateDiag(Map<String, List<Long>> byLayer) {
+        long freshest = -1;
+        for (List<Long> ps : byLayer.values())
+            if (!ps.isEmpty())
+                freshest = Math.max(freshest, ps.get(ps.size() - 1));
+        List<Map.Entry<String, List<Long>>> entries =
+                new ArrayList<>(byLayer.entrySet());
+        final long fr = freshest;
+        entries.sort((a, b) -> Double.compare(
+                layerScore(b.getKey(), b.getValue(), fr),
+                layerScore(a.getKey(), a.getValue(), fr)));
+        StringBuilder sb = new StringBuilder();
+        int n = 0;
+        for (Map.Entry<String, List<Long>> e : entries) {
+            if (n++ >= 5) break;
+            if (sb.length() > 0) sb.append("; ");
+            sb.append(e.getKey()).append(" presents=")
+              .append(e.getValue().size())
+              .append(String.format(Locale.US, " score=%.1f",
+                      layerScore(e.getKey(), e.getValue(), fr)));
+        }
+        // Candidates with no presents at all still matter.
+        for (String cand : candidates) {
+            if (n >= 5) break;
+            if (!byLayer.containsKey(cand)) {
+                if (sb.length() > 0) sb.append("; ");
+                sb.append(cand).append(" presents=0 score=0.0");
+                n++;
+            }
+        }
+        int ex = 0;
+        for (String e : excludedLayers) {
+            if (ex++ >= 5) break;
+            if (sb.length() > 0) sb.append("; ");
+            sb.append("excluded:").append(e);
+        }
+        return sb.length() == 0 ? "none" : sb.toString();
     }
 
     private void pushDiag(String line) {
         diagLog.addLast(line);
-        while (diagLog.size() > 60) diagLog.removeFirst();
+        while (diagLog.size() > 200) diagLog.removeFirst();
     }
 
     // ---------------- layer candidates ----------------
@@ -665,26 +809,54 @@ public class FpsMeter {
         String text = readFile(listFile());
         if (text == null || text.isEmpty()) return false;
         List<String> pkgMatches = new ArrayList<>();
-        List<String> fallback = new ArrayList<>();
+        List<String> surfaceFallback = new ArrayList<>();
+        List<String> otherFallback = new ArrayList<>();
+        List<String> excluded = new ArrayList<>();
         for (String rawLine : text.split("\n")) {
             String name = rawLine.trim();
-            if (name.isEmpty() || isSystemLayer(name)) continue;
+            if (name.isEmpty()) continue;
             String low = name.toLowerCase(Locale.US);
-            if (low.contains("background for") || low.contains("splash")
-                    || low.contains("activityrecordinputsink")
-                    || low.contains("windowtoken")
-                    || low.contains("snapshot")) continue;
+            String reason = null;
+            if (isSystemLayer(name)) reason = "system-or-coldtune";
+            else if (low.contains("background for")) reason = "background";
+            else if (low.contains("splash")) reason = "splash";
+            else if (low.contains("activityrecordinputsink")
+                    || low.contains("inputconsumer")
+                    || low.contains("input sink")
+                    || low.contains("inputsink")) reason = "input-sink";
+            else if (low.contains("windowtoken")) reason = "window-token";
+            else if (low.contains("snapshot")) reason = "snapshot";
+            else if (low.contains("touch") || low.contains("pointer")
+                    || low.contains("cursor")) reason = "touch-pointer";
+            if (reason != null) {
+                if (excluded.size() < 20)
+                    excluded.add(name + " reason=" + reason);
+                continue;
+            }
             if (!foregroundPkg.isEmpty() && name.contains(foregroundPkg)) {
                 pkgMatches.add(name);
             } else if (low.contains("surfaceview") || low.contains("blast")) {
-                // DroidDeck/emulators may draw on layers without the
-                // package name; keep as fallback candidates.
-                fallback.add(name);
+                // Unknown presenting surface: a game launched via
+                // DroidDeck/Winlator may draw under another package
+                // while foreground stays the launcher. Always probe
+                // these, even when package layers exist.
+                surfaceFallback.add(name);
+            } else {
+                otherFallback.add(name);
             }
         }
-        List<String> chosen = !pkgMatches.isEmpty() ? pkgMatches : fallback;
-        chosen.sort((a, b) -> Integer.compare(layerRank(a), layerRank(b)));
-        if (chosen.size() > 8) chosen = new ArrayList<>(chosen.subList(0, 8));
+        excludedLayers = excluded;
+        List<String> chosen = new ArrayList<>(pkgMatches);
+        chosen.addAll(surfaceFallback);
+        if (chosen.isEmpty()) chosen.addAll(otherFallback);
+        chosen.sort((a, b) -> {
+            int r = Integer.compare(layerRank(a), layerRank(b));
+            if (r != 0) return r;
+            boolean ap = !foregroundPkg.isEmpty() && a.contains(foregroundPkg);
+            boolean bp = !foregroundPkg.isEmpty() && b.contains(foregroundPkg);
+            return Boolean.compare(bp, ap);
+        });
+        if (chosen.size() > 12) chosen = new ArrayList<>(chosen.subList(0, 12));
         candidates = chosen;
         if (!candidates.isEmpty())
             log("FPS candidates for " + foregroundPkg + ": " + candidates);
@@ -708,7 +880,7 @@ public class FpsMeter {
      * A UI layer presenting at 37 must not hide a game surface
      * presenting at 20.
      */
-    private String pickLayer(Map<String, List<Long>> byLayer) {
+    String pickLayer(Map<String, List<Long>> byLayer) {
         long freshest = -1;
         for (List<Long> ps : byLayer.values()) {
             if (!ps.isEmpty())
@@ -716,21 +888,52 @@ public class FpsMeter {
         }
         if (freshest < 0) return null;
         String best = null;
-        int bestRank = Integer.MAX_VALUE;
-        long bestNewest = -1;
+        double bestScore = -1;
         for (Map.Entry<String, List<Long>> e : byLayer.entrySet()) {
-            List<Long> ps = e.getValue();
-            if (ps.isEmpty()) continue;
-            long newest = ps.get(ps.size() - 1);
-            if (freshest - newest > 500_000_000L) continue;
-            int rank = layerRank(e.getKey());
-            if (rank < bestRank || (rank == bestRank && newest > bestNewest)) {
-                best = e.getKey();
-                bestRank = rank;
-                bestNewest = newest;
+            double score = layerScore(e.getKey(), e.getValue(), freshest);
+            if (score > bestScore) { bestScore = score; best = e.getKey(); }
+        }
+        if (best == null) return null;
+        // Hysteresis: keep the locked layer while it still presents
+        // steadily; switch only to a clearly better surface (game
+        // surface class, or far more recent presents). This stops
+        // flapping between equal layers on every periodic probe,
+        // while still escaping a touch-only UI layer that went
+        // quiet: its score collapses as its presents age out.
+        List<Long> cur = byLayer.get(currentLayer);
+        if (cur != null && !best.equals(currentLayer)) {
+            double curScore = layerScore(currentLayer, cur, freshest);
+            boolean curFresh = !cur.isEmpty()
+                    && freshest - cur.get(cur.size() - 1) <= 500_000_000L;
+            if (curFresh && curScore > 0 && bestScore < curScore * 1.6
+                    && layerRank(best) >= layerRank(currentLayer)) {
+                return currentLayer;
             }
         }
         return best;
+    }
+
+    /**
+     * Candidate score: presents in the last 2 s (present clock),
+     * weighted by surface class. A game SurfaceView presenting at
+     * 30 FPS scores far above an activity/UI layer that only
+     * presents when touched; a quiet layer scores 0 once its
+     * newest present is >1 s behind the freshest layer.
+     */
+    static double layerScore(String name, List<Long> presentsNs,
+                             long freshestNs) {
+        if (presentsNs == null || presentsNs.isEmpty()) return 0;
+        long newest = presentsNs.get(presentsNs.size() - 1);
+        if (freshestNs - newest > 1_000_000_000L) return 0;
+        int recent = 0;
+        for (long p : presentsNs)
+            if (p > freshestNs - WINDOW_NS) recent++;
+        double classWeight = layerRank(name) == 0 ? 1.5
+                : layerRank(name) == 1 ? 1.35
+                : layerRank(name) == 2 ? 1.2 : 1.0;
+        double recency = 1.0 - Math.min(1.0,
+                (freshestNs - newest) / 1_000_000_000.0) * 0.5;
+        return recent * classWeight * recency;
     }
 
     static boolean isSystemLayer(String name) {
@@ -785,23 +988,38 @@ public class FpsMeter {
             if (ms > lateMs) c.lateIntervals++;
         }
         c.activeIntervals = active.size();
-        if (c.activeIntervals < 4 || activeSpanMs <= 0) return c;
-        if (c.idleIntervals >= 2) {
-            // Two or more >=100 ms gaps in a 2 s window is not
-            // steady gameplay (menu/loading bursts would otherwise
-            // read as their burst rate). Hold, do not decide.
-            return c;
-        }
+        if (c.activeIntervals < 3 || activeSpanMs <= 0) return c;
         c.avgMs = activeSpanMs / c.activeIntervals;
         c.rawFps = 1000.0 / c.avgMs;
-        c.fps = refreshHz > 0 ? Math.min(refreshHz, c.rawFps) : c.rawFps;
-        c.latePct = 100.0 * c.lateIntervals / c.activeIntervals;
+        c.displayFps = refreshHz > 0
+                ? Math.min(refreshHz, c.rawFps) : c.rawFps;
+        if (c.activeIntervals < 4) return c; // display-only burst
+        if (c.idleIntervals >= 2 && !steadyDespiteGaps(
+                c.activeIntervals, activeSpanMs, c.idleIntervals)) {
+            // Idle gaps dominate: ghost for Auto, but displayFps
+            // above keeps the HUD showing presenting frames.
+            return c;
+        }
+        c.fps = c.displayFps;
+        // Idle gaps count as late so Auto never downshifts on a
+        // hitchy window it would otherwise read as clean.
+        c.latePct = 100.0 * (c.lateIntervals + c.idleIntervals)
+                / Math.max(1, c.activeIntervals + c.idleIntervals);
         java.util.Collections.sort(active);
         c.p50 = percentile(active, 0.50);
         c.p90 = percentile(active, 0.90);
         c.p99 = percentile(active, 0.99);
         c.ghost = false;
         return c;
+    }
+
+    /** Steady gameplay despite >=100 ms gaps: enough active frames
+     *  covering most of the window. Pure; simulated in tests. */
+    static boolean steadyDespiteGaps(int activeIntervals,
+                                     double activeSpanMs,
+                                     int idleIntervals) {
+        return activeIntervals >= 15 && activeSpanMs >= 900.0
+                && idleIntervals <= Math.max(2, activeIntervals / 8);
     }
 
     private static double percentile(List<Double> sorted, double q) {
@@ -899,13 +1117,22 @@ public class FpsMeter {
         c.activeIntervals = (int) Math.min(Integer.MAX_VALUE, activeFrames);
         c.idleIntervals = (int) Math.min(Integer.MAX_VALUE, idleFrames);
         c.lateIntervals = (int) Math.min(Integer.MAX_VALUE, lateFrames);
-        if (activeFrames < 5 || weightedMs <= 0) return c;
-        if (idleFrames >= 2) return c; // idle gaps: not steady gameplay
+        if (activeFrames < 3 || weightedMs <= 0) return c;
         c.avgMs = weightedMs / activeFrames;
         c.spanMs = weightedMs;
         c.rawFps = 1000.0 / c.avgMs;
-        c.fps = refreshHz > 0 ? Math.min(refreshHz, c.rawFps) : c.rawFps;
-        c.latePct = 100.0 * lateFrames / activeFrames;
+        c.displayFps = refreshHz > 0
+                ? Math.min(refreshHz, c.rawFps) : c.rawFps;
+        if (activeFrames < 5) return c; // display-only burst
+        if (idleFrames >= 2 && !steadyDespiteGaps(
+                (int) Math.min(Integer.MAX_VALUE, activeFrames),
+                weightedMs,
+                (int) Math.min(Integer.MAX_VALUE, idleFrames))) {
+            return c; // ghost for Auto; displayFps keeps HUD alive
+        }
+        c.fps = c.displayFps;
+        c.latePct = 100.0 * (lateFrames + idleFrames)
+                / Math.max(1, activeFrames + idleFrames);
         java.util.Collections.sort(expanded);
         c.p50 = percentile(expanded, 0.50);
         c.p90 = percentile(expanded, 0.90);
@@ -948,14 +1175,66 @@ public class FpsMeter {
 
     private static FpsMeter shared;
     private static int refs;
+    private static final java.util.TreeMap<String, Integer> consumers =
+            new java.util.TreeMap<>();
     public static synchronized FpsMeter acquire(Context c) {
+        return acquire(c, "unknown");
+    }
+    /** Named consumer (panel/hud/auto): one central sampler is
+     *  shared; sampling runs while any consumer holds a reference,
+     *  so HUD-only keeps the same 1 Hz cadence as the panel. */
+    public static synchronized FpsMeter acquire(Context c, String who) {
         if (shared == null) shared = new FpsMeter(c);
         refs++;
+        consumers.put(who, consumers.getOrDefault(who, 0) + 1);
         if (!shared.measuring) shared.start();
         return shared;
     }
-    public static synchronized void release() {
+    /** HUD/panel heartbeat: if the sampler thread died or a
+     *  refcount race stopped measuring while a consumer is still
+     *  on screen, restart sampling instead of sitting on "--"
+     *  until something else (panel open, touch) revives it. */
+    public static synchronized void ensureSampling(String who) {
+        if (shared == null) return;
+        if (!consumers.containsKey(who)) return;
+        if (!shared.measuring) {
+            shared.log("sampler restarted by " + who
+                    + " (was stopped with consumers " + consumers + ")");
+            shared.start();
+        } else if (shared.samplerThread == null
+                || !shared.samplerThread.isAlive()) {
+            shared.log("sampler thread restarted by " + who);
+            shared.samplerRunning = false;
+            shared.startSampler();
+        }
+    }
+    static synchronized String consumerSummary() {
+        return consumers.isEmpty() ? "none" : consumers.toString();
+    }
+    /** Shed meter state under memory pressure (90% RAM survival):
+     *  diagnostics/log/candidates/presents go; session counters
+     *  stay so Copy report keeps its summary. Safe while measuring
+     *  (sampler rebuilds candidates/presents next window) and
+     *  never touches an open panel. */
+    public static synchronized void trimMemory() {
+        if (shared == null) return;
+        // Keep last-200 diag history; it is the evidence trail.
+        if (shared.log.length() > 4096) {
+            shared.log.delete(0, shared.log.length() - 4096);
+        }
+        shared.candidates = new ArrayList<>();
+        shared.presents.clear();
+        shared.forceProbeAll = true;
+    }
+
+    public static synchronized void release() { release("unknown"); }
+    public static synchronized void release(String who) {
         if (refs > 0) refs--;
+        Integer n = consumers.get(who);
+        if (n != null) {
+            if (n <= 1) consumers.remove(who);
+            else consumers.put(who, n - 1);
+        }
         if (refs == 0 && shared != null) shared.stop();
     }
     public static synchronized String sessionSummary() {
@@ -974,7 +1253,7 @@ public class FpsMeter {
             shared.samples, shared.ghostSamples, shared.staleSamples,
             shared.layerSwitches, shared.latencySamples,
             shared.timestatsSamples, shared.lastSignal,
-            shortName(shared.lastMainName));
+            shared.lastMainName);
     }
     public static synchronized String diagSummary() {
         if (shared == null || shared.diagLog.isEmpty()) return "";

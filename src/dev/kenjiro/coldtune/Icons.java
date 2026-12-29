@@ -50,6 +50,8 @@ final class Icons {
     static final int MEMORY = 27;   // RAM usage
     static final int HUD = 28;      // FPS HUD overlay
     static final int DOWNLOAD = 29; // built-in updater
+    static final int STICKS = 30;   // L3+R3 panel trigger
+    static final int FLOATING = 31; // floating panel button
 
     /** Mode index -> icon type. */
     static final int[] MODE_ICON_TYPES = {SNOW, SCALES, BOLT, CHIP, TARGET};
@@ -459,6 +461,31 @@ final class Icons {
                 path.lineTo(cx + 0.82f * u, cy + 0.82f * u);
                 path.lineTo(cx + 0.82f * u, cy + 0.42f * u);
                 canvas.drawPath(path, p);
+                break;
+            }
+            case STICKS: {
+                // Two stick caps side by side, pressed together.
+                for (int side = -1; side <= 1; side += 2) {
+                    float sx = cx + side * 0.46f * u;
+                    canvas.drawCircle(sx, cy + 0.22f * u, u * 0.40f, p);
+                    canvas.drawCircle(sx, cy - 0.20f * u, u * 0.27f, p);
+                    line(path, cx, cy, u, side * 0.46f, -0.02f,
+                            side * 0.46f, 0.14f);
+                    p.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(sx, cy - 0.20f * u, u * 0.08f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                }
+                canvas.drawPath(path, p);
+                break;
+            }
+            case FLOATING: {
+                // Small glass circle floating over a screen corner.
+                RectF screen = new RectF(cx - 0.92f * u, cy - 0.62f * u,
+                        cx + 0.92f * u, cy + 0.62f * u);
+                canvas.drawRoundRect(screen, u * 0.20f, u * 0.20f, p);
+                canvas.drawCircle(cx + 0.48f * u, cy + 0.18f * u, u * 0.30f, p);
+                p.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(cx + 0.48f * u, cy + 0.18f * u, u * 0.10f, p);
                 break;
             }
             default:

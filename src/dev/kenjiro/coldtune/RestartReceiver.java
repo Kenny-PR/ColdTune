@@ -46,7 +46,8 @@ public class RestartReceiver extends BroadcastReceiver {
     private static final long STALE_MS = 12_000;
 
     static boolean needed(Context ctx) {
-        return CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx);
+        return CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx)
+                || MemoryShield.isEnabled(ctx) || MemoryShield.isOwned(ctx);
     }
 
     static void arm(Context ctx) {

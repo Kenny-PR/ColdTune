@@ -41,6 +41,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -50,16 +51,18 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * Quick panel over games, toggled by the rear buttons M1/M2.
+ * Quick panel over games. Triggers: M1/M2 rear buttons, L3+R3
+ * both-sticks combo, and an optional floating button (code71).
  *
  * Proven on Kenjiro's Portal (diagnostic 2026-12-28): M1 arrives as
  * KEYCODE_BUTTON_Z (101, scan 309) and M2 as KEYCODE_BUTTON_C (98,
  * scan 306) through AccessibilityService key filtering, in launcher
- * and in game. This service intercepts ONLY those two keys, and only
- * while the feature is enabled in Settings and the overlay permission
- * is granted; every other key passes through untouched. It never
+ * and in game. This service intercepts only enabled panel trigger
+ * keys, and only while the feature is enabled in Settings and the
+ * overlay permission is granted; a single L3 or R3 always passes
+ * through to the game, and every other key is untouched. It never
  * reads window content. When the feature is off or a permission is
- * revoked, M1/M2 keep their stock behavior.
+ * revoked, all buttons keep their stock behavior.
  *
  * Panel v2: Aurora Premium floating overlay from the LEFT (right edge
  * is AYN's floating bar), header clock/battery, hero temp + mode +
@@ -69,7 +72,7 @@ import java.util.Locale;
  * open their own submenus, so the main panel stays simple; both write
  * via PServer (proven on Kenjiro's Portal), brightness + volume
  * sliders, screenshot + open-app actions. 60/120Hz omitted until
- * verified. B/Back, M1/M2 or tapping outside closes it.
+ * verified. B/Back, any enabled trigger or tapping outside closes it.
  */
 public class QuickPanelService extends AccessibilityService {
 
@@ -77,6 +80,12 @@ public class QuickPanelService extends AccessibilityService {
     private static final int SCAN_M1 = 309;
     private static final int KEY_M2 = KeyEvent.KEYCODE_BUTTON_C; // 98
     private static final int SCAN_M2 = 306;
+    private static final int KEY_L3 = KeyEvent.KEYCODE_BUTTON_THUMBL; // 106
+    private static final int KEY_R3 = KeyEvent.KEYCODE_BUTTON_THUMBR; // 107
+    private final PanelTriggerCombo stickCombo = new PanelTriggerCombo();
+    private FloatingButtonView floatingView;
+    private WindowManager.LayoutParams floatingParams;
+    private ValueAnimator floatingAnimator;
 
     private static final PathInterpolator EASE = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
 
@@ -174,6 +183,7 @@ public class QuickPanelService extends AccessibilityService {
     private static volatile long currentTopAtMs;
 
     public static String foregroundPackage() { return foregroundPackage; }
+    static boolean isBound() { return instance != null; }
 
     /** MainActivity resumed: ColdTune itself is now in front. */
     public static void noteCurrentTop(String pkg) {
@@ -181,6 +191,20 @@ public class QuickPanelService extends AccessibilityService {
             currentTopPackage = pkg;
             currentTopAtMs = System.currentTimeMillis();
         }
+        refreshFloating();
+    }
+
+    /** MainActivity paused: floating button may show over the game. */
+    public static void noteMainPaused() {
+        currentTopPackage = "";
+        currentTopAtMs = System.currentTimeMillis();
+        refreshFloating();
+    }
+
+    /** Recreate/refresh/remove the floating button from prefs. */
+    public static void refreshFloating() {
+        QuickPanelService s = instance;
+        if (s != null) s.handler.post(s::ensureFloating);
     }
 
     /**
@@ -225,6 +249,19 @@ public class QuickPanelService extends AccessibilityService {
         if (s != null) s.handler.post(s::closePanel);
     }
 
+    /** OPEN_PANEL wake press: true if the accessibility service is
+     *  bound (panel opening or already open), false if not bound
+     *  yet so the caller can keep waiting briefly. */
+    public static boolean openIfClosed() {
+        QuickPanelService s = instance;
+        if (s == null) return false;
+        if (!s.panelOpen && !s.closing) {
+            QuickPanel.noteTrigger(s, "wake-press");
+            s.handler.post(s::openPanel);
+        }
+        return true;
+    }
+
     // ---------- accessibility lifecycle ----------
 
     @Override protected void onServiceConnected() {
@@ -239,8 +276,10 @@ public class QuickPanelService extends AccessibilityService {
         // re-ensures the detached revival watchdog. (The watchdog
         // is primary now; this bind can lag until something else,
         // like a tile tap, binds the process.)
+        MemoryShield.reconcile(this, "accessibility rebind", false);
         if (ColdTuneService.panelSurvival(this)
-                || CacheGuard.isEnabled(this)) {
+                || CacheGuard.isEnabled(this)
+                || MemoryShield.isEnabled(this)) {
             RestartReceiver.arm(this);
             RevivalWatchdog.ensure(this, true, null);
             try { ColdTuneService.refresh(this); }
@@ -249,6 +288,7 @@ public class QuickPanelService extends AccessibilityService {
         // Accessibility rebind is also an FPS HUD revival path: if
         // it was left on, restart it now (panel is closed here).
         FpsHudService.ensureRunning(this);
+        ensureFloating();
     }
 
     /** Revive the survival foreground service (Quick Panel and/or
@@ -258,7 +298,8 @@ public class QuickPanelService extends AccessibilityService {
      *  moment the user reaches for the panel. */
     private void reviveGuard(String why) {
         if (ColdTuneService.panelSurvival(this)
-                || CacheGuard.isEnabled(this)) {
+                || CacheGuard.isEnabled(this)
+                || MemoryShield.isEnabled(this)) {
             // Keep the detached watchdog launched even when the
             // service is alive; refresh the service itself only
             // when it is gone, to avoid FGS churn on every press.
@@ -281,6 +322,10 @@ public class QuickPanelService extends AccessibilityService {
 
     private void trimMemoryNow() {
         if (panelOpen || closing) return;
+        // Floating button is tiny; drop it under pressure and let
+        // it recreate cleanly a moment later if still enabled.
+        removeFloating();
+        handler.postDelayed(this::ensureFloating, 2000);
         stopFps();
         fpsMeter = null;
         rootView = null;
@@ -347,6 +392,8 @@ public class QuickPanelService extends AccessibilityService {
                 foregroundPackage = pkg;
                 foregroundPackageAtMs = currentTopAtMs;
                 AutoFps.noteForeground(this, pkg);
+                MemoryShield.noteForeground(this, pkg);
+                ensureFloating();
             }
         }
     }
@@ -354,12 +401,14 @@ public class QuickPanelService extends AccessibilityService {
     @Override public void onInterrupt() { }
 
     @Override public boolean onUnbind(Intent intent) {
+        removeFloating();
         closePanelNow();
         if (instance == this) instance = null;
         return super.onUnbind(intent);
     }
 
     @Override public void onDestroy() {
+        removeFloating();
         closePanelNow();
         if (instance == this) instance = null;
         // If we are being torn down under pressure while the panel
@@ -374,7 +423,7 @@ public class QuickPanelService extends AccessibilityService {
         super.onDestroy();
     }
 
-    private static boolean isTrigger(KeyEvent e) {
+    private static boolean isM1M2(KeyEvent e) {
         int scan = e.getScanCode();
         if (e.getKeyCode() == KEY_M1) return scan == 0 || scan == SCAN_M1;
         if (e.getKeyCode() == KEY_M2) return scan == 0 || scan == SCAN_M2;
@@ -382,23 +431,52 @@ public class QuickPanelService extends AccessibilityService {
     }
 
     @Override protected boolean onKeyEvent(KeyEvent event) {
-        if (!isTrigger(event)) return false; // everything else passes through
+        boolean m1m2 = isM1M2(event);
+        boolean stick = event.getKeyCode() == KEY_L3
+                || event.getKeyCode() == KEY_R3;
+        if (!m1m2 && !stick) return false; // everything else passes through
         if (!QuickPanel.isEnabled(this) || !QuickPanel.hasOverlay(this)) {
             // Feature off or permission revoked: panel stops cleanly
-            // and M1/M2 keep stock behavior.
+            // and every button keeps stock behavior.
+            stickCombo.reset();
             if (panelOpen) handler.post(this::closePanelNow);
+            removeFloating();
             return false;
         }
-        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-            reviveGuard("M1/M2 press");
-            handler.post(this::togglePanel);
+        if (m1m2) {
+            if (!QuickPanel.triggerM1M2(this)) return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN
+                    && event.getRepeatCount() == 0) {
+                reviveGuard("M1/M2 press");
+                handler.post(() -> togglePanel("m1m2"));
+            }
+            return true; // consume DOWN+UP so the game never sees M1/M2
         }
-        return true; // consume DOWN+UP so the game never sees M1/M2
+        // L3/R3: single stick clicks always reach the game; only
+        // the both-sticks combo toggles (see PanelTriggerCombo).
+        if (!QuickPanel.triggerSticks(this)) {
+            stickCombo.reset();
+            return false;
+        }
+        int result = stickCombo.onKey(
+                event.getKeyCode() == KEY_L3,
+                event.getAction() == KeyEvent.ACTION_DOWN,
+                event.getRepeatCount() > 0,
+                event.getEventTime());
+        if (result == PanelTriggerCombo.TOGGLE) {
+            reviveGuard("L3+R3 press");
+            handler.post(() -> togglePanel("l3r3"));
+            return true;
+        }
+        return result == PanelTriggerCombo.CONSUME;
     }
 
     // ---------- panel open/close ----------
 
-    private void togglePanel() {
+    private void togglePanel(String source) {
+        QuickPanel.noteTrigger(this, source);
+        MemoryShield.appendLog(this, "Panel trigger source=" + source
+                + " action=" + (panelOpen ? "close" : "open") + ".");
         if (panelOpen) closePanel();
         else openPanel();
     }
@@ -407,6 +485,7 @@ public class QuickPanelService extends AccessibilityService {
         if (panelOpen || closing) return;
         reviveGuard("panel open");
         if (!QuickPanel.isEnabled(this) || !QuickPanel.hasOverlay(this)) return;
+        removeFloating(); // never cover the panel itself
         if (wm == null) wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         Theme.load(this); // panel follows the chosen theme / LED accent
         buildPanel();
@@ -557,11 +636,13 @@ public class QuickPanelService extends AccessibilityService {
                     // Panel fully gone: a HUD left on (toggled in the
                     // panel, or dead after a kill) appears now.
                     FpsHudService.ensureRunning(QuickPanelService.this);
+                    ensureFloating();
                 }));
         } else {
             panelOpen = false;
             closing = false;
             FpsHudService.ensureRunning(this);
+            ensureFloating();
         }
         ring = null;
         hudButton = null;
@@ -571,6 +652,218 @@ public class QuickPanelService extends AccessibilityService {
         fanOpen = false;
         handler.removeCallbacks(ledApplyPending);
         busy = false;
+    }
+
+
+    // ---------- floating button trigger ----------
+
+    private boolean shouldShowFloating() {
+        return QuickPanel.isEnabled(this)
+                && QuickPanel.hasOverlay(this)
+                && QuickPanel.triggerFloating(this)
+                && !panelOpen && !closing
+                && !getPackageName().equals(currentTopPackage);
+    }
+
+    /** Create/refresh/remove the floating Cold Gauge button. */
+    private void ensureFloating() {
+        if (wm == null) wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        if (!shouldShowFloating()) {
+            removeFloating();
+            return;
+        }
+        Theme.load(this);
+        if (floatingView != null) {
+            floatingView.invalidate();
+            return;
+        }
+        int size = dp(56);
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int x = QuickPanel.floatX(this);
+        int y = QuickPanel.floatY(this);
+        if (x < 0) x = Math.max(0, screenW - size - dp(10));
+        if (y < 0) y = Math.max(0, screenH / 2 - size / 2);
+        x = Math.max(0, Math.min(x, Math.max(0, screenW - size)));
+        y = Math.max(0, Math.min(y, Math.max(0, screenH - size)));
+        floatingParams = new WindowManager.LayoutParams(
+                size, size,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT);
+        floatingParams.gravity = Gravity.TOP | Gravity.START;
+        floatingParams.x = x;
+        floatingParams.y = y;
+        floatingParams.windowAnimations = 0;
+        floatingView = new FloatingButtonView(this);
+        floatingView.setContentDescription("ColdTune floating panel button");
+        try {
+            wm.addView(floatingView, floatingParams);
+        } catch (Exception e) {
+            floatingView = null;
+            floatingParams = null;
+            return;
+        }
+        if (QuickPanel.animationsEnabled(this)) {
+            floatingView.setAlpha(0f);
+            floatingView.setScaleX(0.7f);
+            floatingView.setScaleY(0.7f);
+            floatingView.animate().alpha(0.86f).scaleX(1f).scaleY(1f)
+                    .setDuration(260).setInterpolator(EASE).start();
+        } else {
+            floatingView.setAlpha(0.86f);
+        }
+    }
+
+    private void removeFloating() {
+        if (floatingAnimator != null) {
+            floatingAnimator.cancel();
+            floatingAnimator = null;
+        }
+        if (floatingView != null && wm != null) {
+            try { wm.removeView(floatingView); } catch (Exception ignored) { }
+        }
+        floatingView = null;
+        floatingParams = null;
+    }
+
+    /** Snap the floating button to the nearest screen edge. */
+    private void snapFloatingToEdge() {
+        if (floatingView == null || floatingParams == null || wm == null) return;
+        int size = floatingParams.width;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int targetX = floatingParams.x + size / 2 < screenW / 2
+                ? dp(6) : Math.max(dp(6), screenW - size - dp(6));
+        floatingParams.y = Math.max(0,
+                Math.min(floatingParams.y, Math.max(0, screenH - size)));
+        if (!QuickPanel.animationsEnabled(this)) {
+            floatingParams.x = targetX;
+            try { wm.updateViewLayout(floatingView, floatingParams); }
+            catch (Exception ignored) { }
+            QuickPanel.saveFloatPos(this, floatingParams.x, floatingParams.y);
+            return;
+        }
+        if (floatingAnimator != null) floatingAnimator.cancel();
+        final int fromX = floatingParams.x;
+        floatingAnimator = ValueAnimator.ofFloat(0f, 1f);
+        floatingAnimator.setDuration(240);
+        floatingAnimator.setInterpolator(EASE);
+        floatingAnimator.addUpdateListener(a -> {
+            if (floatingView == null || floatingParams == null) return;
+            float t = (float) a.getAnimatedValue();
+            floatingParams.x = Math.round(fromX + (targetX - fromX) * t);
+            try { wm.updateViewLayout(floatingView, floatingParams); }
+            catch (Exception ignored) { }
+        });
+        floatingAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator a) {
+                if (floatingParams != null) {
+                    QuickPanel.saveFloatPos(QuickPanelService.this,
+                            floatingParams.x, floatingParams.y);
+                }
+            }
+        });
+        floatingAnimator.start();
+    }
+
+    /**
+     * Small Cold Gauge glass circle: tap toggles the panel, drag
+     * moves it (snaps to the nearest edge, position remembered),
+     * long-press turns the floating button off. Only its own
+     * bounds capture touch; the game keeps everything else.
+     */
+    private class FloatingButtonView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float downRawX, downRawY;
+        private int startX, startY;
+        private boolean dragging;
+        private boolean longPressed;
+        private final Runnable longPress = () -> {
+            if (dragging) return;
+            longPressed = true;
+            QuickPanel.setTriggerFloating(QuickPanelService.this, false);
+            MemoryShield.appendLog(QuickPanelService.this,
+                    "Panel trigger source=floating action=long-press-off.");
+            removeFloating();
+            Toast.makeText(QuickPanelService.this,
+                    "Floating button off. Turn it back on in Settings.",
+                    Toast.LENGTH_LONG).show();
+        };
+
+        FloatingButtonView(Context c) { super(c); }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            float r = Math.min(getWidth(), getHeight()) / 2f - dpf(2);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new LinearGradient(cx - r, cy - r, cx + r, cy + r,
+                    Theme.withAlpha(Theme.card(), 225),
+                    Theme.withAlpha(Theme.bgBottom(), 235),
+                    Shader.TileMode.CLAMP));
+            canvas.drawCircle(cx, cy, r, paint);
+            paint.setShader(null);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(dpf(1.6f));
+            paint.setColor(Theme.withAlpha(Theme.accent(), 190));
+            canvas.drawCircle(cx, cy, r, paint);
+            Icons.draw(canvas, Icons.GAUGE, cx, cy, r * 1.25f,
+                    Theme.accent(), getResources().getDisplayMetrics().density);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent e) {
+            if (floatingParams == null) return false;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downRawX = e.getRawX();
+                    downRawY = e.getRawY();
+                    startX = floatingParams.x;
+                    startY = floatingParams.y;
+                    dragging = false;
+                    longPressed = false;
+                    setAlpha(1f);
+                    handler.postDelayed(longPress, 550);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = e.getRawX() - downRawX;
+                    float dy = e.getRawY() - downRawY;
+                    if (!dragging && Math.hypot(dx, dy) > dp(8)) {
+                        dragging = true;
+                        handler.removeCallbacks(longPress);
+                    }
+                    if (dragging && wm != null) {
+                        int screenW = getResources().getDisplayMetrics().widthPixels;
+                        int screenH = getResources().getDisplayMetrics().heightPixels;
+                        floatingParams.x = Math.max(0, Math.min(
+                                startX + Math.round(dx),
+                                Math.max(0, screenW - floatingParams.width)));
+                        floatingParams.y = Math.max(0, Math.min(
+                                startY + Math.round(dy),
+                                Math.max(0, screenH - floatingParams.height)));
+                        try { wm.updateViewLayout(this, floatingParams); }
+                        catch (Exception ignored) { }
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    handler.removeCallbacks(longPress);
+                    setAlpha(0.86f);
+                    if (longPressed) return true;
+                    if (dragging) {
+                        snapFloatingToEdge();
+                    } else if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                        reviveGuard("floating button press");
+                        togglePanel("floating");
+                    }
+                    dragging = false;
+                    return true;
+                default:
+                    return false;
+            }
+        }
     }
 
     // ---------- panel UI ----------
@@ -667,10 +960,16 @@ public class QuickPanelService extends AccessibilityService {
         RingView(Context c) {
             super(c);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dpf(2.2f));
+            paint.setStrokeWidth(dpf(3f));
             paint.setColor(Theme.accent());
             paint.setShadowLayer(dpf(8), 0, 0, Theme.withAlpha(Theme.accent(), 160));
             setLayerType(LAYER_TYPE_SOFTWARE, null); // shadow needs software
+            // Panel carries 20dp elevation; ring must outrank it or
+            // Android draws the panel over the ring (same bug as
+            // Settings sheet 18dp vs ring 0 in MainActivity).
+            setElevation(dpf(64));
+            setTranslationZ(dpf(64));
+            setAlpha(1f);
             setVisibility(INVISIBLE);
         }
 
@@ -965,7 +1264,7 @@ public class QuickPanelService extends AccessibilityService {
         statusView.setGravity(Gravity.CENTER_VERTICAL);
         footRow.addView(statusView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        TextView hint = text("M1/M2 · B close", 11, Theme.muted(), false);
+        TextView hint = text(QuickPanel.triggerSummary(this) + " · B close", 11, Theme.muted(), false);
         hint.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
         footRow.addView(hint, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1295,20 +1594,21 @@ public class QuickPanelService extends AccessibilityService {
         if (fpsRunning) return;
         fpsRunning = true;
         fpsThread = new Thread(() -> {
-            fpsMeter = FpsMeter.acquire(this);
+            fpsMeter = FpsMeter.acquire(this, "panel");
             while (fpsRunning && panelOpen) {
                 FpsMeter.Snapshot snap = fpsMeter.sample();
                 handler.post(() -> {
                     if (!panelOpen || fpsView == null) return;
-                    if (snap.main != null && snap.main.fps > 0) {
-                        fpsView.setText(String.format(Locale.US, "%.0f FPS", snap.main.fps));
+                    if (snap.displayFps > 0) {
+                        // Same snapshot/displayFps as the HUD.
+                        fpsView.setText(String.format(Locale.US, "%.0f FPS", snap.displayFps));
                     } else {
                         fpsView.setText("— FPS");
                     }
                 });
                 try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
             }
-            if (fpsMeter != null) { FpsMeter.release(); fpsMeter = null; }
+            if (fpsMeter != null) { FpsMeter.release("panel"); fpsMeter = null; }
         }, "panel-fps");
         fpsThread.setDaemon(true);
         fpsThread.start();
@@ -1505,7 +1805,7 @@ public class QuickPanelService extends AccessibilityService {
             lp.topMargin = dp(10);
             root.addView(row, lp);
         }
-        TextView foot = text("M1/M2 close panel · B back", 11, Theme.muted(), false);
+        TextView foot = text(QuickPanel.triggerSummary(this) + " close panel · B back", 11, Theme.muted(), false);
         foot.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(20));
@@ -1982,7 +2282,7 @@ public class QuickPanelService extends AccessibilityService {
         actLp.topMargin = dp(6);
         root.addView(actions, actLp);
 
-        TextView foot = text("M1/M2 close panel · B back", 11, Theme.muted(), false);
+        TextView foot = text(QuickPanel.triggerSummary(this) + " close panel · B back", 11, Theme.muted(), false);
         foot.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams footLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(20));

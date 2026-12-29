@@ -1980,6 +1980,37 @@ public final class TuneEngine {
 
     // ---------- report ----------
 
+    /** Own footprint for survival reports: PSS/RSS/oom_score_adj,
+     *  no new permissions (own process only). -1 = unreadable. */
+    private static String ownProcessLine(Context ctx) {
+        long pssKb = -1, rssKb = -1;
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager)
+                    ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am != null) {
+                android.os.Debug.MemoryInfo[] infos =
+                        am.getProcessMemoryInfo(
+                                new int[]{android.os.Process.myPid()});
+                if (infos != null && infos.length > 0 && infos[0] != null) {
+                    pssKb = infos[0].getTotalPss();
+                }
+            }
+        } catch (Exception ignored) { }
+        try {
+            String status = readFile("/proc/self/status").value;
+            if (status != null) {
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile("VmRSS:\\s*(\\d+)").matcher(status);
+                if (m.find()) rssKb = Long.parseLong(m.group(1));
+            }
+        } catch (Exception ignored) { }
+        String oomVal = readFile("/proc/self/oom_score_adj").value;
+        String oom = oomVal == null ? "" : oomVal.trim();
+        return "pid=" + android.os.Process.myPid()
+                + " pssKb=" + pssKb + " rssKb=" + rssKb
+                + " oomScoreAdj=" + (oom.isEmpty() ? "unreadable" : oom);
+    }
+
     public static String buildReport(Context ctx, String actionLog) {
         // Proper log format (Kenjiro, 2026-12-28): every line is
         // "yyyy-MM-dd HH:mm:ss.SSS L/Tag: key=value ...", grouped
@@ -2000,6 +2031,7 @@ public final class TuneEngine {
         sb.append(ts).append(" I/Thermal: source=")
                 .append(tr == null ? "none" : tr.label + " value=" + tr.text())
                 .append('\n');
+        sb.append(ts).append(" I/Process: ").append(ownProcessLine(ctx)).append('\n');
         sb.append(ts).append(" I/Mode: detected=").append(d.kind)
                 .append(d.mode >= 0 ? " mode=" + MODE_NAMES[d.mode] : "")
                 .append(d.detail.isEmpty() ? "" : " detail=" + d.detail)
@@ -2081,7 +2113,9 @@ public final class TuneEngine {
         } else {
             sb.append(LogFmt.normalize(logText, "ColdTune"));
         }
+        sb.append(QuickPanel.reportSection(ctx));
         sb.append(RevivalWatchdog.reportSection(ctx));
+        sb.append(MemoryShield.reportSection(ctx));
 
         File dir = filesDir(ctx);
         if (dir != null) {

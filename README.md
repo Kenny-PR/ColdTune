@@ -6,20 +6,20 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu
 like the Thor. It gives the Portal that missing in-game quick panel on
-**M1/M2**, plus cold-first tuning that lowers CPU and GPU limits in
+**M1/M2** (or both sticks **L3+R3**, or an optional floating button),
+plus cold-first tuning that lowers CPU and GPU limits in
 controlled steps so games can run cooler and quieter — without root.
 
 One tap applies a mode, Stock restores your original limits exactly, and
 every apply is verified by reading the values back from the device.
 
-> **Beta note (v1.0.1):** Odin 3 Portal (CQ8725S) support is
-> experimental and unconfirmed on real hardware until a tester verifies it.
-> Portal 2 (QCS8550) values are unchanged. On unknown chips, tuning modes
-> are disabled; the panel, fan, LED and RAM tools still work.
+> **Compatibility:** ColdTune is made for the AYN Odin2 Portal only.
+> Other devices are not confirmed to work, even if the app opens.
+> On unknown chips, tuning modes are disabled.
 
 ## Screenshots
 
-| Main screen | M1/M2 quick panel |
+| Main screen | Quick panel |
 |---|---|
 | ![Main screen](docs/assets/main-screen.jpg) | ![Quick panel](docs/assets/quick-panel.jpg) |
 
@@ -42,9 +42,13 @@ Mode changes apply directly, with no confirmation screen, and confirm fast
 by readback. A background safety re-check makes sure the system does not
 re-pin the limits.
 
-### M1/M2 quick panel
+### Quick panel
 
-Press M1 or M2 anywhere — home screen or inside a game:
+Press M1 or M2, or press both sticks **L3+R3** together, anywhere —
+home screen or inside a game. A single stick click still reaches the
+game. An optional floating button can open it too (off by default;
+tap for the panel, drag to move, long-press turns it off). Each
+trigger can be turned on or off in Settings:
 
 - Live temperature, FPS and RAM usage at a glance.
 - All five modes; Auto is shown as 8 step dots, so you can see what it is
@@ -66,9 +70,16 @@ Press M1 or M2 anywhere — home screen or inside a game:
   ColdTune itself, the app you are currently in, and essential system
   parts — then reports how many apps closed and how much memory was
   actually freed, measured, not promised.
-- **Cache Guard** (off by default) watches memory pressure every 2 s and
-  frees clean file cache early and gently, before games run out of room
-  or Android starts killing background apps.
+- **Cache Guard** (off by default) watches available memory every 2 s and
+  frees clean file cache gently and with spacing (no repeated chasing),
+  before games run out of room or Android starts killing background apps.
+  With Memory Shield on it backs off further, since the game and
+  ColdTune are already protected.
+- **Memory Shield** (experimental, Portal 2 only, off by default, tester
+  builds): Android's low-memory killer can only close background apps,
+  so your game and ColdTune stay alive when RAM is nearly full.
+  Background apps may close sooner, and extreme memory can still freeze
+  the device. Turn it off before a system update or uninstalling.
 
 ### Make it yours
 
@@ -86,16 +97,17 @@ Press M1 or M2 anywhere — home screen or inside a game:
   Stable or Beta channel, daily auto-check). Downloads are verified
   and Android confirms every install.
 
-Current release: **v1.0.1** (versionCode: 54). Includes the built-in
-updater, stronger RAM survival, earlier Cache Guard, AYN
-intermediate-cap baseline handling, and experimental Odin 3 Portal
-support.
+Current stable release: **v1.0.1** (versionCode: 56).
+Current beta: **v1.0.2-beta3** (versionCode: 79), with Memory Shield,
+gentler Cache Guard, organized Settings, panel triggers, a steadier
+FPS HUD, and Save log file.
 
 ## Requirements
 
-- AYN Odin2 Portal (QCS8550), Android 13.
+- AYN Odin2 Portal (QCS8550), Android 13. Other devices are not
+  confirmed to work, even if the app opens.
 - Permissions: display over other apps and accessibility (the quick panel
-  listens only for M1/M2 and never reads your screen), modify system
+  listens only for enabled panel buttons and never reads your screen), modify system
   settings (brightness slider), notifications (active mode with Restore
   Stock).
 
@@ -118,7 +130,7 @@ Android SDK (platform 34, build-tools 34.0.0).
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
 ./build.sh
-# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.1.apk
+# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.2-beta3.apk
 # Override the output path with OUT=/path/to/ColdTune.apk ./build.sh
 ```
 

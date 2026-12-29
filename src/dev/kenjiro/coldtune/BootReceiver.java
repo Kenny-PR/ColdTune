@@ -21,7 +21,12 @@ public class BootReceiver extends BroadcastReceiver {
                 && !"com.htc.intent.action.QUICKBOOT_POWERON".equals(action)) {
             return;
         }
-        if (CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx)) {
+        // Memory Shield: device_config persists across reboot.
+        // Pref on = verify/reapply; pref off with owned leftover =
+        // restore. Independent of the boot-reapply mode toggle.
+        MemoryShield.reconcile(ctx, "boot", true);
+        if (CacheGuard.isEnabled(ctx) || ColdTuneService.panelSurvival(ctx)
+                || MemoryShield.isEnabled(ctx)) {
             // Arm every revival path at boot: fallback alarm plus
             // the detached watchdog script (its launch retries from
             // the service heartbeat if PServer is not up yet), then

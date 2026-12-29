@@ -8,6 +8,7 @@ import android.app.Activity;
 import android.app.StatusBarManager;
 import android.content.ClipData;
 import android.content.ComponentName;
+import android.content.ContentValues;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -29,15 +30,16 @@ import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
 import android.util.TypedValue;
-import android.view.FocusFinder;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -54,6 +56,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -104,6 +109,12 @@ public class MainActivity extends Activity {
     private LinearLayout themeSheet;     // theme picker sheet
     private LinearLayout aboutSheet;     // premium About sheet
     private LinearLayout updateSheet;    // built-in updater sheet
+    private LinearLayout shieldSheet;    // Memory Shield warning sheet
+    private Button shieldConfirmBtn;
+    private Button shieldCancelBtn;
+    private LinearLayout shieldRow;
+    private TextView shieldToggleValue;
+    private TextView shieldRowSubtitle;
     private TextView updateRowSubtitle;
     private TextView autoCheckToggleValue;
     private TextView channelValue;
@@ -122,6 +133,21 @@ public class MainActivity extends Activity {
     private LinearLayout activeSheet;    // settings panel while open
     private View sheetOpener;            // morph origin / focus return
     private Button settingsCloseBtn;
+    // Organized Settings: page stack inside the settings sheet.
+    // -1 = group list, 0..4 = groups, 5 = Quick Panel permissions.
+    private int settingsGroup = -1;
+    private int settingsReturnGroup = -1; // group to return to from a child sheet
+    private boolean settingsPageAnimating;
+    private final LinearLayout[] settingsPages = new LinearLayout[7];
+    private final LinearLayout[] settingsGroupCards = new LinearLayout[5];
+    private final TextView[] settingsGroupSummaries = new TextView[5];
+    private final View[] settingsGroupFirstRow = new View[7];
+    private TextView settingsBreadcrumb;
+    private TextView settingsHint;
+    private TextView themeRowValue;
+    private LinearLayout permissionStrip;
+    private Icons.IconView permissionStripIcon;
+    private TextView permissionStripText;
     private TextView animToggleValue;
     private TextView wattsToggleValue;
     private TextView bootToggleValue;
@@ -130,6 +156,9 @@ public class MainActivity extends Activity {
     private TextView fpsHudToggleValue;
     private TextView quickToggleValue;
     private TextView quickRowSubtitle;
+    private TextView m1m2ToggleValue;
+    private TextView sticksToggleValue;
+    private TextView floatingToggleValue;
     private Icons.IconView overlayRowValue;
     private Icons.IconView accessRowValue;
     private boolean animationsPref = true;
@@ -145,8 +174,13 @@ public class MainActivity extends Activity {
     private boolean sheetOpen;
     private boolean sheetAnimating;
     private boolean sheetSwitchPending; // close->open: main stays blocked
-    private int lastStickDirection;
-    private long lastStickMoveMs;
+    private final StickDirection stickDirection = new StickDirection();
+    private long sheetAnimStartMs;
+    private long settingsPageAnimStartMs;
+    private View lastSheetFocusView;
+    private final List<String> inputLog = new ArrayList<>();
+    private long lastInputLogMs;
+    private String lastInputLogKey = "";
     private boolean entranceDone;
     private int tickCount;
     private float uiScale = 1f;
@@ -159,7 +193,11 @@ public class MainActivity extends Activity {
             updateChips();
             updateBars(false); // permanent left live feed, foreground only
             if (tickCount % 4 == 0 && !busy) refreshDetection(false);
-            if (tickCount % 4 == 0 && sheetOpen) refreshCacheGuardRow();
+            if (tickCount % 4 == 0 && sheetOpen) {
+                refreshCacheGuardRow();
+                refreshShieldRow();
+                refreshSettingsSummaries();
+            }
             handler.postDelayed(this, 500);
         }
     };
@@ -238,7 +276,7 @@ public class MainActivity extends Activity {
         View p = v;
         while (p != null) {
             if (p == settingsSheet || p == themeSheet || p == aboutSheet
-                    || p == updateSheet) return true;
+                    || p == updateSheet || p == shieldSheet) return true;
             android.view.ViewParent parent = p.getParent();
             p = parent instanceof View ? (View) parent : null;
         }
@@ -274,6 +312,8 @@ public class MainActivity extends Activity {
         if (activeSheet == themeSheet) return themeCards[Theme.index()];
         if (activeSheet == aboutSheet) return aboutCloseBtn;
         if (activeSheet == updateSheet) return updateActionBtn;
+        if (activeSheet == shieldSheet) return shieldCancelBtn;
+        if (activeSheet == settingsSheet) return settingsPageDefaultFocus();
         return settingsCloseBtn;
     }
 
@@ -288,19 +328,180 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    /** Route a D-pad direction inside the active sheet only. */
-    private void moveSheetFocus(int direction) {
-        if (activeSheet == null) return;
+    /**
+     * Route a D-pad/stick direction inside the active sheet only.
+     * Explicit ordered chain, not FocusFinder: the organized
+     * Settings pages live in a FrameLayout stack with hidden pages
+     * focus-blocked, and geometric search from a card/row could
+     * return null (Kenjiro: A opened a group, B went back, but the
+     * stick could not move). The chain is the visible focusable
+     * controls of the current page (or child sheet) in visual
+     * order, Close/Back last; up/left step back, down/right step
+     * forward, ends stop cleanly, never escape to the main layer.
+     */
+    private String moveSheetFocus(int direction) {
+        if (activeSheet == null) return "blocked-no-active-sheet";
+        List<View> chain = sheetFocusChain();
+        if (chain.isEmpty()) return "blocked-chain-empty";
         View current = getCurrentFocus();
-        if (!isInActiveSheet(current)) {
-            View def = sheetDefaultFocus();
-            if (def != null) def.requestFocus();
-            return;
+        int idx = chain.indexOf(current);
+        if (idx < 0 && lastSheetFocusView != null) {
+            idx = chain.indexOf(lastSheetFocusView);
+            if (idx >= 0) current = lastSheetFocusView;
         }
-        View next = FocusFinder.getInstance()
-                .findNextFocus(activeSheet, current, direction);
-        if (next != null && isInActiveSheet(next)) next.requestFocus();
-        // Edge of sheet: stay put, never escape to the main layer.
+        if (idx < 0) {
+            View def = sheetDefaultFocus();
+            View target = (def != null && chain.contains(def))
+                    ? def : chain.get(0);
+            focusSheetView(target);
+            return "focused-default:" + viewLabel(target)
+                    + " chain=" + chain.size();
+        }
+        int step = (direction == View.FOCUS_UP
+                || direction == View.FOCUS_LEFT) ? -1 : 1;
+        int next = idx + step;
+        if (next < 0 || next >= chain.size()) {
+            focusSheetView(current);
+            return "edge-stay:" + viewLabel(current)
+                    + " chain=" + chain.size();
+        }
+        focusSheetView(chain.get(next));
+        return "moved:" + idx + "->" + next + ":"
+                + viewLabel(chain.get(next)) + " chain=" + chain.size();
+    }
+
+    /** Focus + move the ring explicitly, even if Android thinks the
+     *  view already had focus and fires no focus-change callback. */
+    private void focusSheetView(View target) {
+        if (target == null) return;
+        lastSheetFocusView = target;
+        target.requestFocus();
+        if (sheetRing != null) {
+            sheetRing.bringToFront();
+            Object tag = target.getTag();
+            float radius = tag instanceof Float ? (Float) tag : 14f;
+            sheetRing.moveTo(target, radius);
+        }
+    }
+
+    private String viewLabel(View v) {
+        if (v == null) return "none";
+        CharSequence cd = v.getContentDescription();
+        if (cd != null && cd.length() > 0) return cd.toString();
+        if (v instanceof Button) return ((Button) v).getText().toString();
+        return v.getClass().getSimpleName() + "#" + v.getId();
+    }
+
+    /** Ring evidence for INPUT: target, bounds, visibility, alpha, Z. */
+    private String ringState() {
+        FocusRingView ring = activeRing();
+        if (ring == null) return " ring=none";
+        return " ring=" + ring.describe();
+    }
+
+    private String inputPageLabel() {
+        if (setupVisible) return "setup-" + setupStep;
+        if (activeSheet == settingsSheet) {
+            if (settingsGroup < 0) return "settings-list";
+            if (settingsGroup == 5) return "settings-permissions";
+            return "settings-" + SETTINGS_GROUP_NAMES[settingsGroup];
+        }
+        if (activeSheet == themeSheet) return "theme";
+        if (activeSheet == aboutSheet) return "about";
+        if (activeSheet == updateSheet) return "updates";
+        if (activeSheet == shieldSheet) return "shield-warning";
+        return sheetOpen || sheetAnimating ? "sheet-unknown" : "main";
+    }
+
+    /** Transition input trap with a hard expiry: a cancelled or
+     *  never-finishing animation can never lock stick/D-pad out. */
+    private boolean inputTrapped() {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (settingsPageAnimating
+                && now - settingsPageAnimStartMs > 350) {
+            settingsPageAnimating = false;
+            recordInput("type=trap-expire page=" + inputPageLabel()
+                    + " decision=settings-page-unlocked");
+        }
+        boolean pageTrap = settingsPageAnimating;
+        boolean sheetTrap = sheetAnimating && sheetAnimStartMs > 0
+                && now - sheetAnimStartMs <= 350;
+        return pageTrap || sheetTrap;
+    }
+
+    private void recordInput(String msg) {
+        synchronized (inputLog) {
+            inputLog.add(LogFmt.line("Input", msg));
+            while (inputLog.size() > 20) inputLog.remove(0);
+        }
+    }
+
+    /** Throttle repeat/blocked spam so the last 20 stay useful. */
+    private void recordInputThrottled(String key, String msg) {
+        long now = android.os.SystemClock.uptimeMillis();
+        if (key.equals(lastInputLogKey) && now - lastInputLogMs < 250) return;
+        lastInputLogKey = key;
+        lastInputLogMs = now;
+        recordInput(msg);
+    }
+
+    private String inputSection() {
+        StringBuilder sb = new StringBuilder();
+        sb.append(LogFmt.section("INPUT"));
+        synchronized (inputLog) {
+            if (inputLog.isEmpty()) {
+                sb.append(LogFmt.line("Input",
+                        "no input events recorded this session"));
+            } else {
+                for (String line : inputLog) sb.append(line).append('\n');
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Visible focusable controls of the top sheet, visual order. */
+    private List<View> sheetFocusChain() {
+        List<View> out = new ArrayList<>();
+        if (activeSheet == settingsSheet
+                && settingsPages[0] != null) {
+            int idx = settingsGroup + 1;
+            if (idx >= 0 && idx < settingsPages.length
+                    && settingsPages[idx] != null) {
+                collectFocusables(settingsPages[idx], out);
+            }
+            if (settingsCloseBtn != null) out.add(settingsCloseBtn);
+        } else if (activeSheet != null) {
+            collectFocusables(activeSheet, out);
+        }
+        // Visual order: top-to-bottom, then left-to-right. Rows and
+        // cards are full width, so this is their on-screen order;
+        // the Theme grid reads row by row.
+        final int[] loc = new int[2];
+        out.sort((a, b) -> {
+            a.getLocationOnScreen(loc);
+            int ay = loc[1], ax = loc[0];
+            b.getLocationOnScreen(loc);
+            int by = loc[1], bx = loc[0];
+            if (Math.abs(ay - by) > dp(12)) return Integer.compare(ay, by);
+            return Integer.compare(ax, bx);
+        });
+        return out;
+    }
+
+    private void collectFocusables(View v, List<View> out) {
+        if (v.getVisibility() != View.VISIBLE) return;
+        if (v.isFocusable() && v.isEnabled() && v.getWidth() > 0
+                && v.getHeight() > 0) {
+            out.add(v);
+        }
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            if (g.getDescendantFocusability()
+                    == ViewGroup.FOCUS_BLOCK_DESCENDANTS) return;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collectFocusables(g.getChildAt(i), out);
+            }
+        }
     }
 
     /** No Android default focus rectangle, ever: our gliding ring is the focus. */
@@ -310,6 +511,22 @@ public class MainActivity extends Activity {
         v.setDefaultFocusHighlightEnabled(false);
         v.setStateListAnimator(null);
         v.setTag(cornerRadiusDp);
+        // Touch selects too: ring target = touched item, same as
+        // stick/D-pad/A target. Return false so click still fires.
+        v.setOnTouchListener((view, ev) -> {
+            if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                if (isInSetup(view)) {
+                    view.requestFocus();
+                    if (setupRing != null) setupRing.moveTo(view, cornerRadiusDp);
+                } else if (isInSheet(view)) {
+                    focusSheetView(view);
+                } else if (!setupVisible && !sheetOpen && !sheetAnimating) {
+                    view.requestFocus();
+                    if (focusRing != null) focusRing.moveTo(view, cornerRadiusDp);
+                }
+            }
+            return false;
+        });
         v.setOnFocusChangeListener((view, hasFocus) -> {
             if (!hasFocus) return;
             // Each layer drives only its own ring: setup controls the
@@ -322,6 +539,7 @@ public class MainActivity extends Activity {
                     setupRing.moveTo(view, cornerRadiusDp);
                 }
             } else if (isInSheet(view)) {
+                lastSheetFocusView = view;
                 if ((sheetOpen || sheetAnimating) && sheetRing != null) {
                     sheetRing.moveTo(view, cornerRadiusDp);
                 }
@@ -383,15 +601,37 @@ public class MainActivity extends Activity {
         private ValueAnimator moveAnim;
         private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
 
         FocusRingView(Context c) {
             super(c);
             setClickable(false);
             setFocusable(false);
+            // ROOT CAUSE of invisible Settings ring (code75): sheets
+            // carry 18dp elevation, rings carried none. Android Z
+            // order is elevation first, child order second, so the
+            // sheet drew OVER the ring even though the ring was added
+            // last. Focus moved, ring existed, sheet covered it.
+            // Ring Z now sits far above every sheet/panel.
+            setElevation(dpf(64));
+            setTranslationZ(dpf(64));
+            setAlpha(1f);
             glow.setStyle(Paint.Style.STROKE);
-            glow.setColor(Theme.withAlpha(Theme.accent(), 90));
+            glow.setColor(Theme.withAlpha(Theme.accent(), 110));
             stroke.setStyle(Paint.Style.STROKE);
             stroke.setColor(Theme.accent());
+            fill.setStyle(Paint.Style.FILL);
+            fill.setColor(Theme.withAlpha(Theme.accent(), 26));
+        }
+
+        String describe() {
+            return viewLabel(target)
+                    + " bounds=" + Math.round(rect.left) + "," + Math.round(rect.top)
+                    + "-" + Math.round(rect.right) + "," + Math.round(rect.bottom)
+                    + " visible=" + (getVisibility() == View.VISIBLE)
+                    + " alpha=" + String.format(Locale.US, "%.2f", getAlpha())
+                    + " z=" + Math.round(getElevation() + getTranslationZ())
+                    + " hasRect=" + hasRect;
         }
 
         /** Forget previous bounds: next moveTo snaps, never glides across screens. */
@@ -405,6 +645,8 @@ public class MainActivity extends Activity {
 
         void moveTo(View view, float cornerRadiusDp) {
             target = view;
+            setAlpha(1f);
+            bringToFront();
             view.post(() -> {
                 if (target != view || !view.isShown()) return;
                 if (view.getWidth() <= 0 || view.getHeight() <= 0) {
@@ -415,7 +657,7 @@ public class MainActivity extends Activity {
                 }
                 RectF dest = boundsInRoot(view);
                 float destRadius = dpf(cornerRadiusDp);
-                float inset = dpf(1.5f);
+                float inset = dpf(3f);
                 dest.inset(-inset, -inset);
                 destRadius += inset;
                 if (!hasRect || reducedMotion) {
@@ -458,7 +700,7 @@ public class MainActivity extends Activity {
             if (target != view || !view.isShown()
                     || view.getWidth() <= 0 || view.getHeight() <= 0) return;
             RectF dest = boundsInRoot(view);
-            float inset = dpf(1.5f);
+            float inset = dpf(3f);
             dest.inset(-inset, -inset);
             rect.set(dest);
             Object tag = view.getTag();
@@ -474,8 +716,10 @@ public class MainActivity extends Activity {
             // Kenjiro's photo (ring pill on the sheet's right edge).
             if (this != activeRing()) return;
             if (target == null || !target.isShown() || sheetAnimating) return;
+            setAlpha(1f);
+            bringToFront();
             RectF dest = boundsInRoot(target);
-            float inset = dpf(1.5f);
+            float inset = dpf(3f);
             dest.inset(-inset, -inset);
             rect.set(dest);
             Object tag = target.getTag();
@@ -507,9 +751,14 @@ public class MainActivity extends Activity {
 
         @Override protected void onDraw(Canvas canvas) {
             if (!hasRect) return;
-            glow.setStrokeWidth(dpf(7f));
+            // Refresh theme colors per draw (theme/LED change live).
+            fill.setColor(Theme.withAlpha(Theme.accent(), 26));
+            glow.setColor(Theme.withAlpha(Theme.accent(), 110));
+            stroke.setColor(Theme.accent());
+            canvas.drawRoundRect(rect, radius, radius, fill);
+            glow.setStrokeWidth(dpf(9f));
             canvas.drawRoundRect(rect, radius, radius, glow);
-            stroke.setStrokeWidth(dpf(2.4f));
+            stroke.setStrokeWidth(dpf(3f));
             canvas.drawRoundRect(rect, radius, radius, stroke);
         }
     }
@@ -663,10 +912,10 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildSettingsSheet();
-        FrameLayout.LayoutParams settingsLp = new FrameLayout.LayoutParams(dp(470),
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+        FrameLayout.LayoutParams settingsLp = new FrameLayout.LayoutParams(dp(640),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         settingsLp.topMargin = dp(14);
-        settingsLp.leftMargin = dp(18);
         settingsSheet.setVisibility(View.INVISIBLE);
         root.addView(settingsSheet, settingsLp);
 
@@ -692,6 +941,13 @@ public class MainActivity extends Activity {
         updateSheet.setVisibility(View.INVISIBLE);
         root.addView(updateSheet, updateLp);
 
+        buildShieldSheet();
+        FrameLayout.LayoutParams shieldLp = new FrameLayout.LayoutParams(dp(640),
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        shieldLp.topMargin = dp(14);
+        shieldSheet.setVisibility(View.INVISIBLE);
+        root.addView(shieldSheet, shieldLp);
+
         buildSetupOverlay();
         root.addView(setupOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -714,6 +970,11 @@ public class MainActivity extends Activity {
         root.getViewTreeObserver().addOnGlobalLayoutListener(this::realignActiveRing);
 
         disableScrollBars(root);
+        // Fallback path: if generic motion ever reaches the view
+        // hierarchy instead of Activity dispatch, root still routes
+        // stick axes into the top sheet/setup layer.
+        root.setOnGenericMotionListener((v, event) ->
+                handleStickMotion(event, "root"));
         setContentView(root);
         refreshDetection(true);
         updateChips();
@@ -729,8 +990,16 @@ public class MainActivity extends Activity {
         } else {
             modeRows[selectedMode].requestFocus();
             runEntrance();
-            if (uiPrefs.getBoolean("reopenThemePicker", false)) {
+            int reopenGroup = uiPrefs.getInt("reopenSettingsGroup", -1);
+            if (reopenGroup >= 0) {
+                uiPrefs.edit().remove("reopenSettingsGroup").apply();
+                handler.postDelayed(() -> {
+                    showSettingsPage(reopenGroup, false);
+                    openPanel(settingsSheet, gearBtn);
+                }, 350);
+            } else if (uiPrefs.getBoolean("reopenThemePicker", false)) {
                 uiPrefs.edit().remove("reopenThemePicker").apply();
+                settingsReturnGroup = 3; // Display
                 handler.postDelayed(() -> openPanel(themeSheet, gearBtn), 350);
             }
         }
@@ -755,7 +1024,7 @@ public class MainActivity extends Activity {
         gearIconLp.gravity = Gravity.CENTER;
         gear.addView(gearIcon, gearIconLp);
         makeFocusable(gear, 24f);
-        gear.setOnClickListener(v -> togglePanel(settingsSheet, gearBtn));
+        gear.setOnClickListener(v -> openSettingsFromGear());
         gearBtn = gear;
         top.addView(gear, new LinearLayout.LayoutParams(dp(46), dp(46)));
         left.addView(top, new LinearLayout.LayoutParams(
@@ -962,15 +1231,26 @@ public class MainActivity extends Activity {
         QuickPanelService.noteCurrentTop(getPackageName());
         // App resume is a revival path: if LMK killed the survival
         // service while playing, restart it now that we are front.
+        MemoryShield.reconcile(this, "app resume", false);
         if (ColdTuneService.panelSurvival(this)
-                || CacheGuard.isEnabled(this)) {
+                || CacheGuard.isEnabled(this)
+                || MemoryShield.isEnabled(this)) {
             try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
         }
+        // Warm the Memory Shield gate cache off the UI thread
+        // (getprop spawns), then refresh its Settings row.
+        new Thread(() -> {
+            MemoryShield.available(this);
+            handler.post(this::refreshShieldRow);
+        }, "coldtune-shield-gate").start();
         refreshQuickPanelRows(); // permission status after system settings
         refreshUpdateRows();
         maybeAutoCheckUpdates();
         refreshCacheGuardRow(); // drop stats after playing
+        refreshShieldRow();
         refreshFpsHudRow(); // HUD may have been toggled in panel
+        refreshSettingsSummaries();
+        QuickPanelService.refreshFloating(); // hidden over ColdTune itself
         FpsHudService.ensureRunning(this); // left-on HUD returns too
         if (setupVisible) {
             setupOverlay.setAlpha(1f);
@@ -994,6 +1274,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         foreground = false;
+        QuickPanelService.noteMainPaused();
         handler.removeCallbacks(ticker);
         handler.removeCallbacks(setupPoll);
         for (ValueAnimator a : new ArrayList<>(running)) a.cancel();
@@ -1001,11 +1282,13 @@ public class MainActivity extends Activity {
             sheetOpen = false;
             sheetAnimating = false;
             sheetSwitchPending = false;
+            settingsPageAnimating = false;
             activeSheet = null;
             if (settingsSheet != null) settingsSheet.setVisibility(View.INVISIBLE);
             if (themeSheet != null) themeSheet.setVisibility(View.INVISIBLE);
             if (aboutSheet != null) aboutSheet.setVisibility(View.INVISIBLE);
             if (updateSheet != null) updateSheet.setVisibility(View.INVISIBLE);
+            if (shieldSheet != null) shieldSheet.setVisibility(View.INVISIBLE);
             settingsScrim.setVisibility(View.GONE);
             gearBtn.setRotation(0f);
             if (sheetRing != null) sheetRing.reset();
@@ -1016,7 +1299,22 @@ public class MainActivity extends Activity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        inputTrapped(); // expire any stuck transition trap first
         int code = event.getKeyCode();
+        if ((setupVisible || sheetOpen || sheetAnimating)
+                && event.getAction() == KeyEvent.ACTION_DOWN) {
+            recordInput("type=key source=0x"
+                    + Integer.toHexString(event.getSource())
+                    + " action=" + event.getAction()
+                    + " keycode=" + code
+                    + " scan=" + event.getScanCode()
+                    + " repeat=" + event.getRepeatCount()
+                    + " axes x=0 y=0 z=0 rz=0 hatX=0 hatY=0"
+                    + " page=" + inputPageLabel()
+                    + " focus=" + viewLabel(getCurrentFocus())
+                    + " chain=" + sheetFocusChain().size()
+                    + " decision=key-routed");
+        }
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         boolean first = event.getRepeatCount() == 0;
         boolean dpad = code == KeyEvent.KEYCODE_DPAD_UP
@@ -1056,15 +1354,33 @@ public class MainActivity extends Activity {
                     || code == KeyEvent.KEYCODE_BACK;
             if (code == KeyEvent.KEYCODE_BUTTON_B
                     || code == KeyEvent.KEYCODE_BACK) {
-                if (first) closePanel();
+                if (first && !inputTrapped()) {
+                    if (activeSheet == settingsSheet && settingsGroup >= 0) {
+                        settingsBack();
+                    } else if (activeSheet != settingsSheet
+                            && settingsReturnGroup >= 0) {
+                        returnToSettingsGroup();
+                    } else {
+                        closePanel();
+                    }
+                }
                 return true;
             }
-            if (sheetAnimating) return dpad || activate || gamepadButton;
+            if (inputTrapped())
+                return dpad || activate || gamepadButton;
             if (dpad) {
-                moveSheetFocus(code == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
+                String decision = moveSheetFocus(
+                        code == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
                         : code == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN
                         : code == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT
                         : View.FOCUS_RIGHT);
+                recordInput("type=key source=0x"
+                        + Integer.toHexString(event.getSource())
+                        + " action=" + event.getAction()
+                        + " keycode=" + code
+                        + " page=" + inputPageLabel()
+                        + " focus=" + viewLabel(getCurrentFocus())
+                        + " decision=" + decision);
                 return true;
             }
             if (activate) {
@@ -1072,8 +1388,8 @@ public class MainActivity extends Activity {
                     View f = getCurrentFocus();
                     if (!isInActiveSheet(f)) {
                         f = sheetDefaultFocus();
-                        if (f != null) f.requestFocus();
                     }
+                    if (f != null) focusSheetView(f);
                     if (f != null && f.isClickable()) f.performClick();
                 }
                 return true;
@@ -1105,40 +1421,90 @@ public class MainActivity extends Activity {
      * underneath receives nothing.
      */
     @Override public boolean dispatchGenericMotionEvent(MotionEvent event) {
-        boolean joystick = (event.getSource() & InputDevice.SOURCE_JOYSTICK)
-                == InputDevice.SOURCE_JOYSTICK;
-        if (joystick && (setupVisible || sheetOpen || sheetAnimating)) {
-            float x = event.getAxisValue(MotionEvent.AXIS_HAT_X)
-                    + event.getAxisValue(MotionEvent.AXIS_X);
-            float y = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
-                    + event.getAxisValue(MotionEvent.AXIS_Y);
-            int direction = 0;
-            if (Math.abs(x) > 0.55f && Math.abs(x) >= Math.abs(y)) {
-                direction = x > 0 ? View.FOCUS_RIGHT : View.FOCUS_LEFT;
-            } else if (Math.abs(y) > 0.55f) {
-                direction = y > 0 ? View.FOCUS_DOWN : View.FOCUS_UP;
-            }
-            if (direction == 0) {
-                lastStickDirection = 0;
-                return true;
-            }
-            long now = event.getEventTime();
-            if (direction == lastStickDirection && now - lastStickMoveMs < 200) {
-                return true; // held stick: steady repeat, not a blur
-            }
-            lastStickDirection = direction;
-            lastStickMoveMs = now;
-            if (setupVisible) {
-                handleSetupKey(direction == View.FOCUS_UP ? KeyEvent.KEYCODE_DPAD_UP
-                        : direction == View.FOCUS_DOWN ? KeyEvent.KEYCODE_DPAD_DOWN
-                        : direction == View.FOCUS_LEFT ? KeyEvent.KEYCODE_DPAD_LEFT
-                        : KeyEvent.KEYCODE_DPAD_RIGHT);
-            } else if (!sheetAnimating) {
-                moveSheetFocus(direction);
+        if (handleStickMotion(event, "activity")) return true;
+        return super.dispatchGenericMotionEvent(event);
+    }
+
+    @Override public boolean onGenericMotionEvent(MotionEvent event) {
+        if (handleStickMotion(event, "activity-on")) return true;
+        return super.onGenericMotionEvent(event);
+    }
+
+    /**
+     * Stick routing, deliberately source-agnostic: code73 required
+     * the joystick class bit and the stick stayed dead on Kenjiro's
+     * Portal while A/B worked, so any generic-motion event with a
+     * deflected X/Y/Z/RZ/hat axis while setup/a sheet is open is
+     * treated as stick input. Direction choice and latch live in
+     * StickDirection: code74's INPUT log proved events arrive and
+     * focus moves, but dominant-axis picking flipped Y -> X inside
+     * one diagonal push and stepped backwards. Y now has priority
+     * and the opposite step is latched until neutral or a clear
+     * opposite push after 300 ms. Every decision, chosen direction
+     * and latch reason are recorded for Copy report INPUT.
+     */
+    private boolean handleStickMotion(MotionEvent event, String via) {
+        if (!setupVisible && !sheetOpen && !sheetAnimating) return false;
+        float ax = event.getAxisValue(MotionEvent.AXIS_X);
+        float ay = event.getAxisValue(MotionEvent.AXIS_Y);
+        float az = event.getAxisValue(MotionEvent.AXIS_Z);
+        float arz = event.getAxisValue(MotionEvent.AXIS_RZ);
+        float hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X);
+        float hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y);
+        String axes = String.format(Locale.US,
+                "axes x=%.2f y=%.2f z=%.2f rz=%.2f hatX=%.2f hatY=%.2f",
+                ax, ay, az, arz, hatX, hatY);
+        boolean trapped = !setupVisible && inputTrapped();
+        StickDirection.Result r = stickDirection.process(
+                ax, ay, az, arz, hatX, hatY,
+                event.getEventTime(), !trapped);
+        String dir = " dir=" + StickDirection.name(r.direction)
+                + " latch=" + r.reason;
+        String prefix = "type=motion via=" + via + " source=0x"
+                + Integer.toHexString(event.getSource())
+                + " action=" + event.getAction() + " keycode=- "
+                + axes + dir
+                + " page=" + inputPageLabel()
+                + " focus=" + viewLabel(getCurrentFocus())
+                + " chain=" + sheetFocusChain().size() + ringState();
+
+        if (!r.step) {
+            if ("neutral-reset".equals(r.reason)) {
+                recordInput(prefix + " decision=neutral-reset");
+            } else if ("neutral".equals(r.reason)
+                    && Math.abs(ax) <= 0.05f && Math.abs(ay) <= 0.05f
+                    && Math.abs(az) <= 0.05f && Math.abs(arz) <= 0.05f
+                    && hatX == 0f && hatY == 0f) {
+                recordInputThrottled("motion-no-axis",
+                        prefix + String.format(Locale.US,
+                                " pointer x=%.0f y=%.0f",
+                                event.getX(), event.getY())
+                        + " decision=no-axis-deflection");
+            } else if (r.direction != 0
+                    || Math.abs(ax) > 0.05f || Math.abs(ay) > 0.05f
+                    || Math.abs(az) > 0.05f || Math.abs(arz) > 0.05f
+                    || hatX != 0f || hatY != 0f) {
+                recordInputThrottled(r.reason + "-" + r.direction,
+                        prefix + " decision=" + r.reason);
             }
             return true;
         }
-        return super.dispatchGenericMotionEvent(event);
+
+        String decision;
+        if (setupVisible) {
+            handleSetupKey(r.direction == View.FOCUS_UP
+                    ? KeyEvent.KEYCODE_DPAD_UP
+                    : r.direction == View.FOCUS_DOWN
+                    ? KeyEvent.KEYCODE_DPAD_DOWN
+                    : r.direction == View.FOCUS_LEFT
+                    ? KeyEvent.KEYCODE_DPAD_LEFT
+                    : KeyEvent.KEYCODE_DPAD_RIGHT);
+            decision = "setup-move";
+        } else {
+            decision = moveSheetFocus(r.direction);
+        }
+        recordInput(prefix + " decision=" + decision + ringState());
+        return true;
     }
 
     // ---------- entrance ----------
@@ -1185,8 +1551,10 @@ public class MainActivity extends Activity {
 
     private void openPanel(final LinearLayout panel, final View opener) {
         refreshQuickPanelRows();
+        refreshSettingsSummaries();
         sheetOpen = true;
         sheetAnimating = true;
+        sheetAnimStartMs = android.os.SystemClock.uptimeMillis();
         sheetSwitchPending = false;
         activeSheet = panel;
         sheetOpener = opener;
@@ -1230,16 +1598,25 @@ public class MainActivity extends Activity {
             animatePanel(panel, startScale, 1f, 0f, 1f, 620, () -> {
                 panel.setLayerType(View.LAYER_TYPE_NONE, null);
                 sheetAnimating = false;
+                // Explicit ring sync, not requestFocus alone: if the
+                // view already held focus Android fires no callback
+                // and the ring would stay hidden/stale. Initial
+                // selection must be visible with no first stick move.
                 if (panel == themeSheet) {
-                    themeCards[Theme.index()].requestFocus();
+                    focusSheetView(themeCards[Theme.index()]);
                 } else if (panel == updateSheet) {
                     refreshUpdateSheet();
-                    if (updateActionBtn != null) updateActionBtn.requestFocus();
+                    if (updateActionBtn != null) focusSheetView(updateActionBtn);
                 } else if (panel == aboutSheet) {
                     if (aboutGauge != null) aboutGauge.sweep();
-                    if (aboutCloseBtn != null) aboutCloseBtn.requestFocus();
+                    if (aboutCloseBtn != null) focusSheetView(aboutCloseBtn);
+                } else if (panel == shieldSheet) {
+                    if (shieldCancelBtn != null) focusSheetView(shieldCancelBtn);
+                } else if (panel == settingsSheet) {
+                    View def = settingsPageDefaultFocus();
+                    if (def != null) focusSheetView(def);
                 } else if (settingsCloseBtn != null) {
-                    settingsCloseBtn.requestFocus();
+                    focusSheetView(settingsCloseBtn);
                 }
             });
             if (opener == gearBtn) animateGear(180f);
@@ -1253,6 +1630,7 @@ public class MainActivity extends Activity {
         final View opener = sheetOpener != null ? sheetOpener : gearBtn;
         sheetOpen = false;
         sheetAnimating = true;
+        sheetAnimStartMs = android.os.SystemClock.uptimeMillis();
         if (sheetRing != null) sheetRing.reset();
         if (focusRing != null) focusRing.reset();
         int[] openerLoc = new int[2];
@@ -1289,6 +1667,8 @@ public class MainActivity extends Activity {
             sheetAnimating = false;
             activeSheet = null;
             if (!sheetSwitchPending) {
+                settingsReturnGroup = -1;
+                showSettingsPage(-1, false);
                 // Fully closed: unfreeze main and snap its ring back
                 // coupled onto the selected mode row.
                 blockMainInput(false);
@@ -1362,6 +1742,11 @@ public class MainActivity extends Activity {
 
     private LinearLayout settingsRow(String title, String subtitle, View valueView,
                                      Runnable onTap) {
+        return settingsRowH(title, subtitle, valueView, onTap, 50);
+    }
+
+    private LinearLayout settingsRowH(String title, String subtitle, View valueView,
+                                      Runnable onTap, int heightDp) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1369,6 +1754,7 @@ public class MainActivity extends Activity {
         row.setBackground(glass(25, Color.argb(48, 255, 255, 255), 1f,
                 Color.argb(34, 255, 255, 255), Color.argb(18, 255, 255, 255)));
         makeFocusable(row, 25f);
+        row.setContentDescription(title);
         row.setOnClickListener(v -> onTap.run());
         LinearLayout labels = new LinearLayout(this);
         labels.setOrientation(LinearLayout.VERTICAL);
@@ -1377,9 +1763,8 @@ public class MainActivity extends Activity {
         row.addView(labels, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (valueView != null) row.addView(valueView);
-        // 50dp rows: 5 settings rows + texts + close fit the 516dp canvas.
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp));
         lp.topMargin = dp(6);
         row.setLayoutParams(lp);
         return row;
@@ -1411,7 +1796,9 @@ public class MainActivity extends Activity {
         }
         refreshQuickPanelRows();
         refreshCacheGuardRow();
+        refreshShieldRow();
         refreshFpsHudRow();
+        refreshSettingsSummaries();
     }
 
     /** Cache Guard toggle pill + live drop stats in the subtitle. */
@@ -1424,6 +1811,7 @@ public class MainActivity extends Activity {
         if (guardRowSubtitle != null) {
             guardRowSubtitle.setText(CacheGuard.subtitle());
         }
+        refreshSettingsSummaries();
     }
 
     private void toggleCacheGuard() {
@@ -1432,10 +1820,145 @@ public class MainActivity extends Activity {
         try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
         refreshCacheGuardRow();
         Toast.makeText(this, on
-                ? "Cache Guard on. It frees clean file cache before "
-                        + "games run out of memory."
+                ? "Cache Guard on. It frees clean file cache gently "
+                        + "before memory runs out."
                 : "Cache Guard off.",
                 Toast.LENGTH_LONG).show();
+    }
+
+    /** Memory Shield pill + state subtitle (Off / On / unavailable / error). */
+    private void refreshShieldRow() {
+        if (shieldToggleValue == null) return;
+        TextView g = togglePill(MemoryShield.isEnabled(this));
+        shieldToggleValue.setText(g.getText());
+        shieldToggleValue.setTextColor(g.getCurrentTextColor());
+        shieldToggleValue.setBackground(g.getBackground());
+        if (shieldRowSubtitle != null) {
+            shieldRowSubtitle.setText(MemoryShield.subtitle(this));
+        }
+        if (shieldRow != null) {
+            shieldRow.setAlpha(MemoryShield.available(this)
+                    || MemoryShield.isEnabled(this) ? 1f : 0.55f);
+        }
+        refreshSettingsSummaries();
+    }
+
+    private void toggleMemoryShield() {
+        if (MemoryShield.isBusy()) {
+            Toast.makeText(this, "Memory Shield is working; give it a few seconds.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (MemoryShield.isEnabled(this)) {
+            // Turning OFF is direct: restore immediately, no warning.
+            MemoryShield.appendLog(this,
+                    "Memory Shield turn-off requested in Settings.");
+            refreshShieldRow();
+            MemoryShield.disable(this, (success, message) -> handler.post(() -> {
+                try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
+                RevivalWatchdog.ensure(this, false, null);
+                refreshShieldRow();
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+            }));
+            return;
+        }
+        if (!MemoryShield.available(this)) {
+            Toast.makeText(this, "Memory Shield is not proven on this device ("
+                    + MemoryShield.gateReason(this)
+                    + "). Nothing was changed.", Toast.LENGTH_LONG).show();
+            refreshShieldRow();
+            return;
+        }
+        // Turning ON first shows the warning sheet; Cancel is the
+        // default focus so an accidental A press cannot enable it.
+        settingsReturnGroup = 2; // Memory
+        togglePanel(shieldSheet, shieldRow != null ? shieldRow : gearBtn);
+    }
+
+    private void confirmMemoryShield() {
+        MemoryShield.appendLog(this,
+                "Memory Shield warning confirmed in Settings.");
+        returnToSettingsGroup();
+        refreshShieldRow();
+        MemoryShield.enable(this, (success, message) -> handler.post(() -> {
+            if (success) {
+                RestartReceiver.arm(this);
+                RevivalWatchdog.ensure(this, true, null);
+                try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
+            }
+            refreshShieldRow();
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        }));
+    }
+
+    /** One clear warning before the global lmkd change. */
+    private void buildShieldSheet() {
+        shieldSheet = new LinearLayout(this);
+        shieldSheet.setOrientation(LinearLayout.VERTICAL);
+        shieldSheet.setPadding(dp(22), dp(16), dp(22), dp(16));
+        shieldSheet.setBackground(panelGlass(26));
+        shieldSheet.setElevation(dpf(18));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        titleRow.addView(new Icons.IconView(this, Icons.SHIELD, Theme.accent()),
+                new LinearLayout.LayoutParams(dp(26), dp(26)));
+        titleRow.addView(text("  Memory Shield", 17, Theme.text(), true));
+        shieldSheet.addView(titleRow);
+
+        TextView body = text("Experimental, Portal 2 only.\n\n"
+                + "Android will only close background apps when memory "
+                + "runs low. Your game and ColdTune stay alive, so M1/M2 "
+                + "keep answering.\n\n"
+                + "Background apps may close sooner. In extreme memory "
+                + "the device can still freeze or be killed by the "
+                + "kernel, so save your game first.\n\n"
+                + "Turn Memory Shield off before a system update (OTA) "
+                + "or before uninstalling ColdTune.",
+                13, Theme.muted(), false);
+        body.setSingleLine(false);
+        body.setMaxLines(12);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyLp.topMargin = dp(12);
+        shieldSheet.addView(body, bodyLp);
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams buttonsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonsLp.topMargin = dp(16);
+
+        shieldCancelBtn = new Button(this);
+        shieldCancelBtn.setText("Cancel");
+        stylePillButton(shieldCancelBtn, 13);
+        shieldCancelBtn.setTextColor(Theme.muted());
+        shieldCancelBtn.setBackground(glass(23,
+                Color.argb(90, 255, 255, 255), 1f,
+                Color.TRANSPARENT, Color.TRANSPARENT));
+        makeFocusable(shieldCancelBtn, 23f);
+        shieldCancelBtn.setOnClickListener(v -> returnToSettingsGroup());
+        buttons.addView(shieldCancelBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)));
+
+        shieldConfirmBtn = new Button(this);
+        shieldConfirmBtn.setText("Turn on Memory Shield");
+        stylePillButton(shieldConfirmBtn, 13);
+        shieldConfirmBtn.setTextColor(Theme.onAccent());
+        shieldConfirmBtn.setBackground(glass(23, 0, 0,
+                Theme.accent(), Theme.accent2()));
+        makeFocusable(shieldConfirmBtn, 23f);
+        shieldConfirmBtn.setOnClickListener(v -> confirmMemoryShield());
+        LinearLayout.LayoutParams confirmLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(46));
+        confirmLp.leftMargin = dp(12);
+        buttons.addView(shieldConfirmBtn, confirmLp);
+
+        shieldSheet.addView(buttons, buttonsLp);
     }
 
     private void refreshFpsHudRow() {
@@ -1444,6 +1967,7 @@ public class MainActivity extends Activity {
         fpsHudToggleValue.setText(g.getText());
         fpsHudToggleValue.setTextColor(g.getCurrentTextColor());
         fpsHudToggleValue.setBackground(g.getBackground());
+        refreshSettingsSummaries();
     }
 
     private void toggleFpsHud() {
@@ -1482,15 +2006,93 @@ public class MainActivity extends Activity {
             accessRowValue.setIcon(ok ? Icons.CHECK : Icons.CHEVRON,
                     ok ? Theme.accent() : Theme.muted());
         }
+        refreshTriggerPill(m1m2ToggleValue, QuickPanel.triggerM1M2(this));
+        refreshTriggerPill(sticksToggleValue, QuickPanel.triggerSticks(this));
+        refreshTriggerPill(floatingToggleValue,
+                QuickPanel.triggerFloating(this));
+        refreshPermissionStrip();
+        refreshSettingsSummaries();
+    }
+
+    private void refreshTriggerPill(TextView pill, boolean on) {
+        if (pill == null) return;
+        TextView t = togglePill(on);
+        pill.setText(t.getText());
+        pill.setTextColor(t.getCurrentTextColor());
+        pill.setBackground(t.getBackground());
+    }
+
+    /** Settings value cell: drawn icon + ON/OFF pill. */
+    private LinearLayout triggerValue(int icon, boolean on, TextView[] pillOut) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        Icons.IconView iv = new Icons.IconView(this, icon, Theme.accent());
+        box.addView(iv, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        TextView pill = togglePill(on);
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.leftMargin = dp(8);
+        box.addView(pill, pillLp);
+        pillOut[0] = pill;
+        return box;
+    }
+
+    private void afterTriggerChange(String message) {
+        try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
+        RevivalWatchdog.ensure(this, true, null);
+        QuickPanelService.refreshFloating();
+        refreshQuickPanelRows();
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    private void toggleTriggerM1M2() {
+        boolean on = !QuickPanel.triggerM1M2(this);
+        QuickPanel.setTriggerM1M2(this, on);
+        afterTriggerChange(on
+                ? "M1 / M2 trigger on."
+                : "M1 / M2 trigger off. The buttons keep normal behavior.");
+    }
+
+    private void toggleTriggerSticks() {
+        boolean on = !QuickPanel.triggerSticks(this);
+        QuickPanel.setTriggerSticks(this, on);
+        afterTriggerChange(on
+                ? "Both sticks trigger on: press L3 + R3 together."
+                : "Both sticks trigger off. Single stick clicks always reach the game.");
+    }
+
+    private void toggleTriggerFloating() {
+        boolean on = !QuickPanel.triggerFloating(this);
+        if (on && !QuickPanel.hasOverlay(this)) {
+            Toast.makeText(this, "First grant permission to show "
+                    + "the floating button over games.", Toast.LENGTH_LONG).show();
+            openOverlaySettings();
+            return;
+        }
+        if (on && !QuickPanel.hasAccessibility(this)) {
+            Toast.makeText(this, "Enable the accessibility service "
+                    + "\u201CColdTune Quick Panel\u201D first.",
+                    Toast.LENGTH_LONG).show();
+            openAccessibilitySettings();
+            return;
+        }
+        if (on && !QuickPanel.isEnabled(this)) QuickPanel.setEnabled(this, true);
+        QuickPanel.setTriggerFloating(this, on);
+        afterTriggerChange(on
+                ? "Floating button on. Tap it for the panel, drag to move, long-press to turn it off."
+                : "Floating button off.");
     }
 
     private void toggleQuickPanel() {
         if (QuickPanel.isEnabled(this) && QuickPanel.ready(this)) {
             QuickPanel.setEnabled(this, false);
             QuickPanelService.closeIfOpen();
+            QuickPanelService.refreshFloating();
             try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
             refreshQuickPanelRows();
-            Toast.makeText(this, "Quick panel off. M1 and M2 are back "
+            Toast.makeText(this, "Quick panel off. Panel buttons are back "
                     + "to their normal behavior.", Toast.LENGTH_LONG).show();
             return;
         }
@@ -1502,16 +2104,19 @@ public class MainActivity extends Activity {
         }
         if (!QuickPanel.hasAccessibility(this)) {
             Toast.makeText(this, "Enable the accessibility service "
-                    + "\u201CColdTune Quick Panel\u201D to hear M1 and M2.",
+                    + "\u201CColdTune Quick Panel\u201D to hear panel buttons.",
                     Toast.LENGTH_LONG).show();
             openAccessibilitySettings();
             return;
         }
         QuickPanel.setEnabled(this, true);
         try { ColdTuneService.refresh(this); } catch (Exception ignored) { }
+        RevivalWatchdog.ensure(this, true, null);
+        QuickPanelService.refreshFloating();
         refreshQuickPanelRows();
-        Toast.makeText(this, "Quick panel ready: M1 or M2 opens and closes it, "
-                + "including inside games.", Toast.LENGTH_LONG).show();
+        Toast.makeText(this, "Quick panel ready: " + QuickPanel.triggerSummary(this)
+                + " opens and closes it, including inside games.",
+                Toast.LENGTH_LONG).show();
     }
 
     private boolean ramBusy;
@@ -1601,13 +2206,286 @@ public class MainActivity extends Activity {
                 + AutoFps.target(this) + " FPS · long-press changes target");
         if (autoTargetValue != null)
             autoTargetValue.setText(AutoFps.target(this) + " FPS");
+        refreshSettingsSummaries();
         refreshActiveLine();
+    }
+
+    // ---------- organized Settings: groups + page stack ----------
+
+    private static final String[] SETTINGS_GROUP_NAMES = {
+            "Quick Panel", "Performance", "Memory", "Display", "App"};
+    private static final String[] SETTINGS_GROUP_SUBS = {
+            "Panel, triggers and permissions",
+            "Auto target, boot and quick tile",
+            "Memory Shield, Cache Guard, Clear RAM",
+            "FPS HUD, theme and animations",
+            "Updates, setup, report and About"};
+    private static final int[] SETTINGS_GROUP_ICONS = {
+            Icons.PANEL, Icons.BOLT, Icons.MEMORY, Icons.SUN, Icons.GEAR};
+
+    private void openSettingsFromGear() {
+        if (sheetOpen && activeSheet == settingsSheet) {
+            closePanel();
+            return;
+        }
+        showSettingsPage(-1, false);
+        togglePanel(settingsSheet, gearBtn);
+    }
+
+    private View settingsPageDefaultFocus() {
+        int idx = settingsGroup + 1;
+        if (idx >= 0 && idx < settingsGroupFirstRow.length
+                && settingsGroupFirstRow[idx] != null) {
+            return settingsGroupFirstRow[idx];
+        }
+        return settingsCloseBtn;
+    }
+
+    /** Show one Settings page: -1 list, 0..4 groups, 5 permissions. */
+    private void showSettingsPage(int group, boolean animate) {
+        if (settingsPages[0] == null) { settingsGroup = group; return; }
+        final int from = settingsGroup;
+        settingsGroup = group;
+        if (settingsBreadcrumb != null) {
+            settingsBreadcrumb.setText(group < 0
+                    ? ""
+                    : group == 5 ? "Settings  >  Quick Panel  >  Permissions"
+                    : "Settings  >  " + SETTINGS_GROUP_NAMES[group]);
+        }
+        if (settingsCloseBtn != null) {
+            settingsCloseBtn.setText(group < 0 ? "Close" : "Back");
+        }
+        if (settingsHint != null) {
+            settingsHint.setText(group < 0 ? "B  Close      A  Open"
+                    : "B  Back      A  Select");
+        }
+        refreshSettingsSummaries();
+        final LinearLayout incoming = settingsPages[group + 1];
+        final LinearLayout outgoing = (from != group && from + 1 >= 0
+                && from + 1 < settingsPages.length) ? settingsPages[from + 1] : null;
+        incoming.setDescendantFocusability(
+                ViewGroup.FOCUS_AFTER_DESCENDANTS);
+        if (!animate || reducedMotion || outgoing == null || outgoing == incoming) {
+            for (LinearLayout page : settingsPages) {
+                if (page == null) continue;
+                boolean show = page == incoming;
+                page.setVisibility(show ? View.VISIBLE : View.GONE);
+                page.setDescendantFocusability(show
+                        ? ViewGroup.FOCUS_AFTER_DESCENDANTS
+                        : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                page.setAlpha(1f);
+                page.setTranslationX(0f);
+            }
+            settingsPageAnimating = false;
+            if (sheetOpen && activeSheet == settingsSheet) {
+                View def = settingsPageDefaultFocus();
+                if (def != null) focusSheetView(def);
+            }
+            return;
+        }
+        // Crossfade/slide: incoming prepared before it becomes visible,
+        // outgoing hidden only at the end, input trapped meanwhile.
+        settingsPageAnimating = true;
+        settingsPageAnimStartMs = android.os.SystemClock.uptimeMillis();
+        final float dir = group > from ? 1f : -1f;
+        incoming.setAlpha(0f);
+        incoming.setTranslationX(dpf(22) * dir);
+        incoming.setVisibility(View.VISIBLE);
+        View def = settingsPageDefaultFocus();
+        if (def != null) focusSheetView(def);
+        ValueAnimator a = anim(300);
+        a.setFloatValues(0f, 1f);
+        a.addUpdateListener(x -> {
+            float t = (float) x.getAnimatedValue();
+            incoming.setAlpha(t);
+            incoming.setTranslationX(dpf(22) * dir * (1f - t));
+            if (outgoing != null) {
+                outgoing.setAlpha(1f - t);
+                outgoing.setTranslationX(dpf(-14) * dir * t);
+            }
+        });
+        a.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator animation) {
+                if (outgoing != null && outgoing != incoming) {
+                    outgoing.setVisibility(View.GONE);
+                    outgoing.setDescendantFocusability(
+                            ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+                    outgoing.setAlpha(1f);
+                    outgoing.setTranslationX(0f);
+                }
+                incoming.setAlpha(1f);
+                incoming.setTranslationX(0f);
+                settingsPageAnimating = false;
+                View def2 = settingsPageDefaultFocus();
+                // Keep ring on the item focus actually landed on
+                // (e.g. Back returns to its group card), else default.
+                View cur = getCurrentFocus();
+                if (cur != null && isInActiveSheet(cur)
+                        && sheetFocusChain().contains(cur)) {
+                    focusSheetView(cur);
+                } else if (def2 != null) {
+                    focusSheetView(def2);
+                }
+            }
+            @Override public void onAnimationCancel(Animator animation) {
+                onAnimationEnd(animation);
+            }
+        });
+        a.start();
+    }
+
+    private void openSettingsGroup(int group) {
+        if (settingsPageAnimating) return;
+        showSettingsPage(group, true);
+    }
+
+    private void settingsBack() {
+        if (settingsPageAnimating) return;
+        if (settingsGroup == 5) {
+            showSettingsPage(0, true);
+            handler.postDelayed(() -> {
+                if (permissionStrip != null) focusSheetView(permissionStrip);
+            }, reducedMotion ? 0 : 320);
+        } else if (settingsGroup >= 0) {
+            int back = settingsGroup;
+            showSettingsPage(-1, true);
+            handler.postDelayed(() -> {
+                if (settingsGroupCards[back] != null) {
+                    focusSheetView(settingsGroupCards[back]);
+                }
+            }, reducedMotion ? 0 : 320);
+        } else {
+            closePanel();
+        }
+    }
+
+    /** Open a child sheet from a group; B/Close returns to that group. */
+    private void openChildSheet(LinearLayout sheet, int group) {
+        settingsReturnGroup = group;
+        togglePanel(sheet, gearBtn);
+    }
+
+    private void returnToSettingsGroup() {
+        int group = settingsReturnGroup;
+        settingsReturnGroup = -1;
+        if (group < 0) {
+            closePanel();
+            return;
+        }
+        showSettingsPage(group, false);
+        togglePanel(settingsSheet, gearBtn);
+    }
+
+    private void refreshPermissionStrip() {
+        if (permissionStrip == null) return;
+        boolean overlay = QuickPanel.hasOverlay(this);
+        boolean access = QuickPanel.hasAccessibility(this);
+        boolean ready = overlay && access;
+        if (permissionStripText != null) {
+            permissionStripText.setText(ready
+                    ? "Permissions ready: over games + accessibility"
+                    : !overlay && !access
+                            ? "Permissions missing: over games + accessibility"
+                            : !overlay ? "Permission missing: over games"
+                            : "Permission missing: accessibility");
+            permissionStripText.setTextColor(ready
+                    ? Theme.text() : Theme.amber());
+        }
+        if (permissionStripIcon != null) {
+            permissionStripIcon.setIcon(ready ? Icons.CHECK : Icons.SHIELD,
+                    ready ? Theme.accent() : Theme.amber());
+        }
+        permissionStrip.setBackground(glass(18,
+                ready ? Theme.withAlpha(Theme.accent(), 150)
+                        : Theme.withAlpha(Theme.amber(), 170),
+                1.2f,
+                ready ? Theme.withAlpha(Theme.accent(), 42)
+                        : Theme.withAlpha(Theme.amber(), 40),
+                ready ? Theme.withAlpha(Theme.accent2(), 30)
+                        : Theme.withAlpha(Theme.amber(), 24)));
+    }
+
+    /** Live one-line summary on each group card. */
+    private void refreshSettingsSummaries() {
+        if (settingsGroupSummaries[0] == null) return;
+        boolean panelReady = QuickPanel.ready(this);
+        settingsGroupSummaries[0].setText(!panelReady ? "Permission missing"
+                : QuickPanel.isEnabled(this) ? "Ready" : "Off");
+        settingsGroupSummaries[0].setTextColor(panelReady
+                ? Theme.accent() : Theme.amber());
+        settingsGroupSummaries[1].setText("Auto " + AutoFps.target(this));
+        settingsGroupSummaries[2].setText(MemoryShield.isEnabled(this)
+                ? "Shield ON" : "Shield OFF");
+        settingsGroupSummaries[3].setText(Theme.NAMES[Theme.index()]
+                + (Theme.matchLed() ? " · LED" : ""));
+        String v = Updater.installedVersionName(this);
+        int dash = v.indexOf('-');
+        settingsGroupSummaries[4].setText("v" + (dash > 0 ? v.substring(0, dash) : v));
+        if (themeRowValue != null) {
+            themeRowValue.setText(Theme.NAMES[Theme.index()]
+                    + (Theme.matchLed() ? " · LED" : ""));
+        }
+        if (matchLedToggleValue != null) {
+            TextView t = togglePill(Theme.matchLed());
+            matchLedToggleValue.setText(t.getText());
+            matchLedToggleValue.setTextColor(t.getCurrentTextColor());
+            matchLedToggleValue.setBackground(t.getBackground());
+        }
+    }
+
+    private LinearLayout settingsGroupCard(int group) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(18), dp(8), dp(16), dp(8));
+        card.setBackground(glass(20, Theme.withAlpha(Theme.cardLine(), 130), 1f,
+                Color.argb(40, 255, 255, 255), Color.argb(18, 255, 255, 255)));
+        card.setContentDescription(SETTINGS_GROUP_NAMES[group] + " settings");
+        makeFocusable(card, 20f);
+        card.setOnClickListener(v -> openSettingsGroup(group));
+        card.addView(new Icons.IconView(this, SETTINGS_GROUP_ICONS[group],
+                Theme.accent()), new LinearLayout.LayoutParams(dp(30), dp(30)));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        labelsLp.leftMargin = dp(16);
+        labels.addView(text(SETTINGS_GROUP_NAMES[group], 19, Theme.text(), true));
+        labels.addView(text(SETTINGS_GROUP_SUBS[group], 13, Theme.muted(), false));
+        card.addView(labels, labelsLp);
+        TextView summary = text("", 15, Theme.accent(), true);
+        settingsGroupSummaries[group] = summary;
+        card.addView(summary);
+        Icons.IconView chevron = chevronIcon();
+        LinearLayout.LayoutParams chevLp = new LinearLayout.LayoutParams(dp(26), dp(26));
+        chevLp.leftMargin = dp(8);
+        card.addView(chevron, chevLp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(62));
+        lp.topMargin = dp(group == 0 ? 0 : 8);
+        card.setLayoutParams(lp);
+        settingsGroupCards[group] = card;
+        return card;
+    }
+
+    private LinearLayout settingsGroupPage(String title, String subtitle) {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.VERTICAL);
+        page.addView(text(title, 21, Theme.text(), true));
+        TextView sub = text(subtitle, 13, Theme.muted(), false);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(2);
+        subLp.bottomMargin = dp(4);
+        page.addView(sub, subLp);
+        return page;
     }
 
     private void buildSettingsSheet() {
         settingsSheet = new LinearLayout(this);
         settingsSheet.setOrientation(LinearLayout.VERTICAL);
-        settingsSheet.setPadding(dp(20), dp(16), dp(20), dp(16));
+        settingsSheet.setPadding(dp(22), dp(16), dp(22), dp(14));
         settingsSheet.setBackground(panelGlass(26));
         settingsSheet.setElevation(dpf(18));
 
@@ -1616,48 +2494,206 @@ public class MainActivity extends Activity {
         settingsTitle.setGravity(Gravity.CENTER_VERTICAL);
         settingsTitle.addView(new Icons.IconView(this, Icons.GEAR, Theme.accent()),
                 new LinearLayout.LayoutParams(dp(24), dp(24)));
-        TextView settingsTitleText = text("  Settings", 17, Theme.text(), true);
-        settingsTitle.addView(settingsTitleText);
+        settingsTitle.addView(text("  Settings", 18, Theme.text(), true));
+        settingsBreadcrumb = text("",
+                13, Theme.muted(), false);
+        settingsBreadcrumb.setGravity(Gravity.END);
+        settingsTitle.addView(settingsBreadcrumb, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         settingsSheet.addView(settingsTitle);
 
-        // Rows scroll inside the sheet; Close is pinned BELOW the scroll
-        // area, always visible. Budget on the 516dp canvas: top margin
-        // 14 + padding 32 + title 24 + scroll 330 + gap 6 + Close 42
-        // = 448dp, so Close can never fall off the bottom.
-        ScrollView scroll = new ScrollView(this);
-        scroll.setFillViewport(true);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setScrollbarFadingEnabled(true);
-        // Belt and braces: even if a bar is ever re-enabled, its thumb
-        // and track draw fully transparent (thin line seen on Portal).
-        android.graphics.drawable.ColorDrawable clear =
-                new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT);
-        scroll.setVerticalScrollbarThumbDrawable(clear);
-        scroll.setVerticalScrollbarTrackDrawable(clear);
-        scroll.setHorizontalScrollbarThumbDrawable(clear);
-        scroll.setHorizontalScrollbarTrackDrawable(clear);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(content, new ScrollView.LayoutParams(
+        // Page stack: group list + 5 groups + permissions. Fixed height
+        // so the sheet never jumps and Close/Back stays pinned below.
+        // Budget on the 516dp canvas: top 14 + padding 30 + title 24
+        // + pages 356 + footer 48 = 472dp, inside the screen.
+        FrameLayout pages = new FrameLayout(this);
+        LinearLayout.LayoutParams pagesLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(356));
+        pagesLp.topMargin = dp(10);
+        settingsSheet.addView(pages, pagesLp);
+
+        // ---- main: 5 group cards ----
+        LinearLayout mainPage = new LinearLayout(this);
+        mainPage.setOrientation(LinearLayout.VERTICAL);
+        for (int g = 0; g < 5; g++) mainPage.addView(settingsGroupCard(g));
+        settingsPages[0] = mainPage;
+        settingsGroupFirstRow[0] = settingsGroupCards[0];
+        pages.addView(mainPage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(330));
-        settingsSheet.addView(scroll, scrollLp);
-        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        scroll.getViewTreeObserver().addOnScrollChangedListener(() -> {
-            if (!sheetAnimating && sheetRing != null) sheetRing.realign();
-        });
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
-        TextView themeValue = text(Theme.NAMES[Theme.index()]
+        // ---- 1 Quick Panel ----
+        LinearLayout quickPage = settingsGroupPage("Quick Panel",
+                "Open the menu inside your game.");
+        quickToggleValue = togglePill(QuickPanel.isEnabled(this)
+                && QuickPanel.ready(this));
+        LinearLayout quickRow = settingsRow("Quick Panel",
+                QuickPanel.statusText(this), quickToggleValue,
+                this::toggleQuickPanel);
+        quickRowSubtitle = (TextView) ((LinearLayout) quickRow.getChildAt(0))
+                .getChildAt(1);
+        quickPage.addView(quickRow);
+        settingsGroupFirstRow[1] = quickRow;
+        TextView[] pillBox = new TextView[1];
+        quickPage.addView(settingsRow("M1 / M2 buttons",
+                "Rear buttons open and close the panel",
+                triggerValue(Icons.PANEL, QuickPanel.triggerM1M2(this), pillBox),
+                this::toggleTriggerM1M2));
+        m1m2ToggleValue = pillBox[0];
+        quickPage.addView(settingsRow("Both sticks L3 + R3",
+                "Press both sticks together; single clicks reach the game",
+                triggerValue(Icons.STICKS, QuickPanel.triggerSticks(this), pillBox),
+                this::toggleTriggerSticks));
+        sticksToggleValue = pillBox[0];
+        quickPage.addView(settingsRow("Floating button",
+                "Tap for panel, drag to move, long-press turns it off",
+                triggerValue(Icons.FLOATING, QuickPanel.triggerFloating(this), pillBox),
+                this::toggleTriggerFloating));
+        floatingToggleValue = pillBox[0];
+
+        permissionStrip = new LinearLayout(this);
+        permissionStrip.setOrientation(LinearLayout.HORIZONTAL);
+        permissionStrip.setGravity(Gravity.CENTER_VERTICAL);
+        permissionStrip.setPadding(dp(16), dp(6), dp(14), dp(6));
+        permissionStrip.setContentDescription("Panel permissions");
+        makeFocusable(permissionStrip, 18f);
+        permissionStrip.setOnClickListener(v -> openSettingsGroup(5));
+        permissionStripIcon = new Icons.IconView(this, Icons.CHECK, Theme.accent());
+        permissionStrip.addView(permissionStripIcon,
+                new LinearLayout.LayoutParams(dp(24), dp(24)));
+        permissionStripText = text("", 14, Theme.text(), true);
+        LinearLayout.LayoutParams stripTextLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        stripTextLp.leftMargin = dp(12);
+        permissionStrip.addView(permissionStripText, stripTextLp);
+        permissionStrip.addView(chevronIcon());
+        LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        stripLp.topMargin = dp(8);
+        permissionStrip.setLayoutParams(stripLp);
+        quickPage.addView(permissionStrip);
+        settingsPages[1] = quickPage;
+        pages.addView(quickPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- permissions sub-page ----
+        LinearLayout permPage = settingsGroupPage("Permissions",
+                "ColdTune only needs these two for the panel.");
+        overlayRowValue = new Icons.IconView(this, Icons.CHEVRON, Theme.muted());
+        overlayRowValue.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+        LinearLayout overlayRow = settingsRow("Permission: over games",
+                "Show the panel on top of the game", overlayRowValue,
+                this::openOverlaySettings);
+        permPage.addView(overlayRow);
+        settingsGroupFirstRow[6] = overlayRow;
+        accessRowValue = new Icons.IconView(this, Icons.CHEVRON, Theme.muted());
+        accessRowValue.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+        permPage.addView(settingsRow("Permission: accessibility",
+                "Hear only panel buttons, nothing else", accessRowValue,
+                this::openAccessibilitySettings));
+        settingsPages[6] = permPage;
+        pages.addView(permPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- 2 Performance ----
+        LinearLayout perfPage = settingsGroupPage("Performance",
+                "How hard the Portal is allowed to work.");
+        autoTargetValue = text(AutoFps.target(this) + " FPS", 13,
+                Theme.accent(), true);
+        LinearLayout autoRow = settingsRow("Auto FPS target",
+                "Frame rate Auto tries to hold, as cold as possible",
+                autoTargetValue, () -> {
+                    int t = AutoFps.cycleTarget(this);
+                    refreshAutoTexts();
+                    Toast.makeText(this, "Auto target: " + t + " FPS",
+                            Toast.LENGTH_SHORT).show();
+                });
+        perfPage.addView(autoRow);
+        settingsGroupFirstRow[2] = autoRow;
+        bootToggleValue = togglePill(bootReapplyPref);
+        perfPage.addView(settingsRow("Reapply on boot",
+                "Your last mode comes back after restart", bootToggleValue, () -> {
+                    bootReapplyPref = !bootReapplyPref;
+                    ModeController.setBootReapply(this, bootReapplyPref);
+                    if (bootReapplyPref && activeMode >= 0 && activeMode < 3) {
+                        ModeController.recordVerifiedMode(this, activeMode);
+                    }
+                    refreshTogglePills();
+                    Toast.makeText(this, bootReapplyPref
+                            ? "After restart, your last mode will come back on its own."
+                            : "After restart, the console will stay on Stock.",
+                            Toast.LENGTH_SHORT).show();
+                }));
+        perfPage.addView(settingsRow("Add quick tile",
+                "Change modes from Quick Settings", chevronIcon(),
+                this::requestAddTile));
+        TextView safety = text("Safety: only lowers limits, never overclocking "
+                + "or voltages. Do not use another tuner at the same time.",
+                12, Theme.muted(), false);
+        safety.setSingleLine(false);
+        safety.setMaxLines(2);
+        LinearLayout.LayoutParams safetyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        safetyLp.topMargin = dp(12);
+        safetyLp.leftMargin = dp(4);
+        perfPage.addView(safety, safetyLp);
+        settingsPages[2] = perfPage;
+        pages.addView(perfPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- 3 Memory ----
+        LinearLayout memoryPage = settingsGroupPage("Memory",
+                "Keep your game and ColdTune alive.");
+        shieldToggleValue = togglePill(MemoryShield.isEnabled(this));
+        shieldRow = settingsRow("Memory Shield",
+                "Protects ColdTune and your game from Android memory kills",
+                shieldToggleValue, this::toggleMemoryShield);
+        shieldRowSubtitle = (TextView) ((LinearLayout) shieldRow.getChildAt(0))
+                .getChildAt(1);
+        memoryPage.addView(shieldRow);
+        settingsGroupFirstRow[3] = shieldRow;
+        guardToggleValue = togglePill(CacheGuard.isEnabled(this));
+        LinearLayout guardRow = settingsRow("Cache Guard",
+                CacheGuard.subtitle(), guardToggleValue,
+                this::toggleCacheGuard);
+        guardRowSubtitle = (TextView) ((LinearLayout) guardRow.getChildAt(0))
+                .getChildAt(1);
+        memoryPage.addView(guardRow);
+        Icons.IconView ramIcon = new Icons.IconView(this, Icons.BROOM,
+                Theme.accent());
+        ramIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+        memoryPage.addView(settingsRow("Clear RAM",
+                "Close background apps, keep the game in front",
+                ramIcon, this::clearRamFromSettings));
+        settingsPages[3] = memoryPage;
+        pages.addView(memoryPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // ---- 4 Display ----
+        LinearLayout displayPage = settingsGroupPage("Display",
+                "What you see on screen.");
+        fpsHudToggleValue = togglePill(FpsMeter.hudEnabled(this));
+        LinearLayout hudRow = settingsRow("FPS HUD",
+                "FPS, Auto step, RAM and temperature over games", fpsHudToggleValue,
+                this::toggleFpsHud);
+        displayPage.addView(hudRow);
+        settingsGroupFirstRow[4] = hudRow;
+        themeRowValue = text(Theme.NAMES[Theme.index()]
                 + (Theme.matchLed() ? " · LED" : ""), 13, Theme.accent(), true);
-        content.addView(settingsRow("Theme",
-                "Colors for the app and panel", themeValue,
-                () -> togglePanel(themeSheet, gearBtn)));
-
+        displayPage.addView(settingsRow("Theme",
+                "Colors for the app and panel", themeRowValue,
+                () -> openChildSheet(themeSheet, 3)));
+        matchLedToggleValue = togglePill(Theme.matchLed());
+        displayPage.addView(settingsRow("Match LED color",
+                "App accent follows your stick LED", matchLedToggleValue,
+                this::toggleMatchLed));
         animToggleValue = togglePill(animationsPref);
-        content.addView(settingsRow("Animations",
+        displayPage.addView(settingsRow("Animations",
                 "Smooth interface motion", animToggleValue, () -> {
                     animationsPref = !animationsPref;
                     getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
@@ -1670,9 +2706,8 @@ public class MainActivity extends Activity {
                     reducedMotion = systemOff || !animationsPref;
                     refreshTogglePills();
                 }));
-
         wattsToggleValue = togglePill(showWattsPref);
-        content.addView(settingsRow("Show power use",
+        displayPage.addView(settingsRow("Show power use",
                 "Watts chip on the main screen", wattsToggleValue, () -> {
                     showWattsPref = !showWattsPref;
                     getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
@@ -1680,124 +2715,26 @@ public class MainActivity extends Activity {
                     chips[1].setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
                     refreshTogglePills();
                 }));
+        settingsPages[4] = displayPage;
+        pages.addView(displayPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
-        bootToggleValue = togglePill(bootReapplyPref);
-        content.addView(settingsRow("Reapply on boot",
-                "Your last mode comes back after restart", bootToggleValue, () -> {
-                    bootReapplyPref = !bootReapplyPref;
-                    ModeController.setBootReapply(this, bootReapplyPref);
-                    // If a mode is active right now, make it the boot target
-                    // even if it was applied before this toggle existed.
-                    if (bootReapplyPref && activeMode >= 0 && activeMode < 3) {
-                        ModeController.recordVerifiedMode(this, activeMode);
-                    }
-                    refreshTogglePills();
-                    Toast.makeText(this, bootReapplyPref
-                            ? "After restart, your last mode will come back on its own."
-                            : "After restart, the console will stay on Stock.",
-                            Toast.LENGTH_SHORT).show();
-                }));
-
-        quickToggleValue = togglePill(QuickPanel.isEnabled(this)
-                && QuickPanel.ready(this));
-        LinearLayout quickRow = settingsRow("Quick Panel M1/M2",
-                QuickPanel.statusText(this), quickToggleValue,
-                this::toggleQuickPanel);
-        quickRowSubtitle = (TextView) ((LinearLayout) quickRow.getChildAt(0))
-                .getChildAt(1);
-        content.addView(quickRow);
-
-        overlayRowValue = new Icons.IconView(this, Icons.CHEVRON, Theme.muted());
-        overlayRowValue.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
-        content.addView(settingsRow("Permission: over games",
-                "Show the panel on top of the game", overlayRowValue,
-                this::openOverlaySettings));
-
-        accessRowValue = new Icons.IconView(this, Icons.CHEVRON, Theme.muted());
-        accessRowValue.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
-        content.addView(settingsRow("Permission: accessibility",
-                "Hear only M1 and M2, nothing else", accessRowValue,
-                this::openAccessibilitySettings));
-
-        Icons.IconView ramIcon = new Icons.IconView(this, Icons.BROOM,
-                Theme.accent());
-        ramIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
-        LinearLayout ramRow = settingsRow("Clear RAM",
-                "Close background apps, keep the game in front",
-                ramIcon, this::clearRamFromSettings);
-        content.addView(ramRow);
-
-        guardToggleValue = togglePill(CacheGuard.isEnabled(this));
-        LinearLayout guardRow = settingsRow("Cache Guard",
-                CacheGuard.subtitle(), guardToggleValue,
-                this::toggleCacheGuard);
-        guardRowSubtitle = (TextView) ((LinearLayout) guardRow.getChildAt(0))
-                .getChildAt(1);
-        content.addView(guardRow);
-
-        fpsHudToggleValue = togglePill(FpsMeter.hudEnabled(this));
-        content.addView(settingsRow("FPS HUD",
-                "FPS, Auto step, RAM and temperature over games", fpsHudToggleValue,
-                this::toggleFpsHud));
-
-        autoTargetValue = text(AutoFps.target(this) + " FPS", 13,
-                Theme.accent(), true);
-        content.addView(settingsRow("Auto FPS target",
-                "Frame rate Auto tries to hold, as cold as possible",
-                autoTargetValue, () -> {
-                    int t = AutoFps.cycleTarget(this);
-                    refreshAutoTexts();
-                    Toast.makeText(this, "Auto target: " + t + " FPS",
-                            Toast.LENGTH_SHORT).show();
-                }));
-
-        content.addView(settingsRow("Add quick tile",
-                "Change modes from Quick Settings", chevronIcon(),
-                this::requestAddTile));
-
-        content.addView(settingsRow("Copy report",
-                "Diagnostics and log to share", chevronIcon(),
-                this::copyReport));
-
-        content.addView(settingsRow("Run setup again",
-                "Welcome and permissions walkthrough", chevronIcon(), () -> {
-                    sheetOpen = false;
-                    sheetAnimating = false;
-                    sheetSwitchPending = false;
-                    activeSheet = null;
-                    settingsSheet.setVisibility(View.INVISIBLE);
-                    themeSheet.setVisibility(View.INVISIBLE);
-                    aboutSheet.setVisibility(View.INVISIBLE);
-                    updateSheet.setVisibility(View.INVISIBLE);
-                    settingsScrim.setVisibility(View.GONE);
-                    gearBtn.setRotation(0f);
-                    if (sheetRing != null) sheetRing.reset();
-                    if (focusRing != null) focusRing.reset();
-                    showSetup(true);
-                }));
-
-        TextView seguridad = text("Safety\nOnly lowers limits, never overclocking or "
-                + "voltages. Do not use another tuner at the same time.",
-                12, Theme.muted(), false);
-        seguridad.setSingleLine(false);
-        seguridad.setMaxLines(3);
-        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        segLp.topMargin = dp(10);
-        content.addView(seguridad, segLp);
-
+        // ---- 5 App ----
+        LinearLayout appPage = settingsGroupPage("App",
+                "Updates, setup and information.");
         Icons.IconView updateIcon = new Icons.IconView(this, Icons.DOWNLOAD,
                 Theme.accent());
         updateIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
-        LinearLayout updateRow = settingsRow("Check for updates",
+        LinearLayout updateRow = settingsRowH("Check for updates",
                 updateRowSubtitleText(), updateIcon,
-                () -> togglePanel(updateSheet, gearBtn));
+                () -> openChildSheet(updateSheet, 4), 44);
         updateRowSubtitle = (TextView) ((LinearLayout) updateRow.getChildAt(0))
                 .getChildAt(1);
-        content.addView(updateRow);
-
+        appPage.addView(updateRow);
+        settingsGroupFirstRow[5] = updateRow;
         autoCheckToggleValue = togglePill(Updater.autoCheck(this));
-        content.addView(settingsRow("Auto check for updates",
+        appPage.addView(settingsRowH("Auto check for updates",
                 "Once a day, from GitHub releases", autoCheckToggleValue, () -> {
                     boolean on = !Updater.autoCheck(this);
                     Updater.setAutoCheck(this, on);
@@ -1806,10 +2743,9 @@ public class MainActivity extends Activity {
                             ? "ColdTune will check for updates once a day."
                             : "Automatic update checks off.",
                             Toast.LENGTH_SHORT).show();
-                }));
-
+                }, 44));
         channelValue = text(Updater.channelName(this), 13, Theme.accent(), true);
-        content.addView(settingsRow("Update channel",
+        appPage.addView(settingsRowH("Update channel",
                 "Stable, or Beta for pre-releases", channelValue, () -> {
                     boolean beta = !Updater.betaChannel(this);
                     Updater.setBetaChannel(this, beta);
@@ -1817,26 +2753,66 @@ public class MainActivity extends Activity {
                     refreshUpdateRows();
                     Toast.makeText(this, "Update channel: "
                             + Updater.channelName(this), Toast.LENGTH_SHORT).show();
-                }));
+                }, 44));
+        appPage.addView(settingsRowH("Run setup again",
+                "Welcome and permissions walkthrough", chevronIcon(), () -> {
+                    sheetOpen = false;
+                    sheetAnimating = false;
+                    sheetSwitchPending = false;
+                    settingsPageAnimating = false;
+                    settingsReturnGroup = -1;
+                    activeSheet = null;
+                    settingsSheet.setVisibility(View.INVISIBLE);
+                    themeSheet.setVisibility(View.INVISIBLE);
+                    aboutSheet.setVisibility(View.INVISIBLE);
+                    updateSheet.setVisibility(View.INVISIBLE);
+                    shieldSheet.setVisibility(View.INVISIBLE);
+                    settingsScrim.setVisibility(View.GONE);
+                    gearBtn.setRotation(0f);
+                    if (sheetRing != null) sheetRing.reset();
+                    if (focusRing != null) focusRing.reset();
+                    showSettingsPage(-1, false);
+                    showSetup(true);
+                }, 44));
+        appPage.addView(settingsRowH("Save log file",
+                "Create a .log file to share", chevronIcon(),
+                this::copyReport, 44));
+        appPage.addView(settingsRowH("About ColdTune",
+                "Version 1.0.2-beta3 · Created by Kenny-PR",
+                chevronIcon(), () -> openChildSheet(aboutSheet, 4), 44));
+        settingsPages[5] = appPage;
+        pages.addView(appPage, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
-        content.addView(settingsRow("About ColdTune",
-                "Version 1.0.2-updater-ranking-fix-test · Created by Kenny-PR", chevronIcon(),
-                () -> togglePanel(aboutSheet, gearBtn)));
-
+        // Footer: hints left, Close/Back pinned right.
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        settingsHint = text("B  Close      A  Open", 12, Theme.muted(), true);
+        footer.addView(settingsHint, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         settingsCloseBtn = new Button(this);
         settingsCloseBtn.setText("Close");
         stylePillButton(settingsCloseBtn, 13);
         settingsCloseBtn.setTextColor(Theme.accent());
         settingsCloseBtn.setBackground(new ColorDrawable(Color.TRANSPARENT));
         makeFocusable(settingsCloseBtn, 23f);
-        settingsCloseBtn.setOnClickListener(v -> closePanel());
-        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
-        closeLp.topMargin = dp(6);
-        closeLp.gravity = Gravity.END;
-        settingsSheet.addView(settingsCloseBtn, closeLp);
-    }
+        settingsCloseBtn.setOnClickListener(v -> {
+            if (settingsGroup >= 0) settingsBack();
+            else closePanel();
+        });
+        footer.addView(settingsCloseBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)));
+        LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        footerLp.topMargin = dp(6);
+        settingsSheet.addView(footer, footerLp);
 
+        showSettingsPage(-1, false);
+        refreshPermissionStrip();
+        refreshSettingsSummaries();
+    }
 
     // ---------- built-in updater ----------
 
@@ -1860,6 +2836,7 @@ public class MainActivity extends Activity {
         if (channelValue != null) {
             channelValue.setText(Updater.channelName(this));
         }
+        refreshSettingsSummaries();
     }
 
     /** Daily silent check; only speaks up when an update exists. */
@@ -1962,7 +2939,7 @@ public class MainActivity extends Activity {
         updateCloseBtn.setTextColor(Theme.accent());
         updateCloseBtn.setBackground(new ColorDrawable(Color.TRANSPARENT));
         makeFocusable(updateCloseBtn, 21f);
-        updateCloseBtn.setOnClickListener(v -> closePanel());
+        updateCloseBtn.setOnClickListener(v -> returnToSettingsGroup());
         LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
                 dp(110), dp(42));
         closeLp.leftMargin = dp(10);
@@ -2103,7 +3080,7 @@ public class MainActivity extends Activity {
     private void toggleMatchLed() {
         getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                 .putBoolean("themeMatchLed", !Theme.matchLed())
-                .putBoolean("reopenThemePicker", true).apply();
+                .putInt("reopenSettingsGroup", 3).apply();
         Theme.load(this);
         recreate();
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
@@ -2180,18 +3157,13 @@ public class MainActivity extends Activity {
             themeCards[i] = card;
         }
 
-        matchLedToggleValue = togglePill(Theme.matchLed());
-        themeSheet.addView(settingsRow("Match LED color",
-                "App accent follows your stick LED", matchLedToggleValue,
-                this::toggleMatchLed));
-
         Button close = new Button(this);
         close.setText("Close");
         stylePillButton(close, 13);
         close.setTextColor(Theme.accent());
         close.setBackground(new ColorDrawable(Color.TRANSPARENT));
         makeFocusable(close, 23f);
-        close.setOnClickListener(v -> closePanel());
+        close.setOnClickListener(v -> returnToSettingsGroup());
         LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
         closeLp.topMargin = dp(6);
@@ -2226,7 +3198,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2-updater-ranking-fix-test · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2-beta3 · AYN Odin2 Portal", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -2237,7 +3209,7 @@ public class MainActivity extends Activity {
         taglineLp.topMargin = dp(8);
         heroText.addView(tagline, taglineLp);
         TextView desc = multiText("The Portal doesn't have a quick menu like the Thor — "
-                + "so ColdTune adds one on M1/M2, with modes, fan, LED and more "
+                + "so ColdTune adds one on M1/M2 or L3+R3, with modes, fan, LED and more "
                 + "inside your game.",
                 14, Theme.muted(), false, 3);
         LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
@@ -2251,7 +3223,7 @@ public class MainActivity extends Activity {
         // Feature grid: 2 columns x 3 rows, drawn icons, no emoji.
         String[][] features = {
                 {"Cold modes + Auto", "Cold to Performance · Auto 30/60/120"},
-                {"M1 / M2 quick panel", "Modes and controls inside your game"},
+                {"Quick panel", "M1/M2, L3+R3 or floating button"},
                 {"Fan + LED sticks", "Quiet to Sport, full RGB colors"},
                 {"FPS HUD", "Live FPS, target, temp and RAM"},
                 {"Clear RAM + Cache Guard", "Free memory before games run out"},
@@ -2301,9 +3273,9 @@ public class MainActivity extends Activity {
                 Theme.withAlpha(Theme.accent(), 26), Theme.withAlpha(Theme.accent2(), 18)));
         safety.addView(new Icons.IconView(this, Icons.SHIELD, Theme.accent()),
                 new LinearLayout.LayoutParams(dp(26), dp(26)));
-        TextView safetyText = multiText("Beta: Odin 3 Portal (CQ8725S) support is experimental "
-                + "and unconfirmed on real hardware. Manual modes only lower limits; "
-                + "Auto never goes above stock. Not affiliated with AYN.", 12.5f, Theme.muted(), false, 2);
+        TextView safetyText = multiText("Confirmed on AYN Odin2 Portal. Odin 2 / Mini may work, "
+                + "not confirmed; other devices not confirmed. Manual modes only lower limits. "
+                + "Not affiliated with AYN.", 12.5f, Theme.muted(), false, 2);
         LinearLayout.LayoutParams safetyTextLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         safetyTextLp.leftMargin = dp(12);
@@ -2313,14 +3285,14 @@ public class MainActivity extends Activity {
         safetyLp.topMargin = dp(10);
         aboutSheet.addView(safety, safetyLp);
 
-        // Footer: credit left, Copy report + Close pinned right.
+        // Footer: credit left, Save log file + Close pinned right.
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
         footer.setGravity(Gravity.CENTER_VERTICAL);
         footer.addView(text("Created by Kenny-PR", 14, Theme.text(), true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button copy = new Button(this);
-        copy.setText("Copy report");
+        copy.setText("Save log file");
         stylePillButton(copy, 13);
         copy.setTextColor(Theme.accent());
         copy.setBackground(glass(21, Theme.withAlpha(Theme.accent(), 90), 1f,
@@ -2338,7 +3310,7 @@ public class MainActivity extends Activity {
         closeBg.setCornerRadius(dpf(21));
         aboutCloseBtn.setBackground(closeBg);
         makeFocusable(aboutCloseBtn, 21f);
-        aboutCloseBtn.setOnClickListener(v -> closePanel());
+        aboutCloseBtn.setOnClickListener(v -> returnToSettingsGroup());
         LinearLayout.LayoutParams aboutCloseLp = new LinearLayout.LayoutParams(dp(120), dp(42));
         aboutCloseLp.leftMargin = dp(10);
         footer.addView(aboutCloseBtn, aboutCloseLp);
@@ -2677,11 +3649,121 @@ public class MainActivity extends Activity {
                 ? persisted : persisted + local;
         if (merged.isEmpty()) merged = local;
         String report = ModeController.english(
-                TuneEngine.buildReport(this, merged + "\n==== FPS ====\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()));
+                TuneEngine.buildReport(this, merged + "\n==== FPS ====\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()))
+                + inputSection();
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        boolean copied = false;
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("ColdTune report", report));
-            Toast.makeText(this, "Report copied. Paste it in the chat.", Toast.LENGTH_LONG).show();
+            copied = true;
+        }
+        String filename = "coldtune-" + new SimpleDateFormat(
+                "yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".log";
+        String saved = saveReportLog(report, filename);
+        boolean shared = shareLogFile(report, filename);
+        if (!shared) {
+            String msg;
+            if (saved != null) {
+                msg = "Saved " + saved + (copied ? " and copied." : ".");
+            } else {
+                msg = copied
+                        ? "Report copied. Log file could not be saved."
+                        : "Log file could not be saved.";
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+        } else if (saved != null) {
+            Toast.makeText(this, "Saved " + saved,
+                    Toast.LENGTH_LONG).show();
+        }
+        logAction("Save log file: file=" + filename + " saved="
+                + (saved == null ? "failed" : saved)
+                + " shared=" + shared + " copied=" + copied);
+    }
+
+    /**
+     * Primary flow: write the .log into cache/shared_logs and open
+     * the Android share sheet with the file attached through
+     * LogFileProvider (content URI, read grant), so it can be sent
+     * to chat/Discord as a file instead of pasted text. Clipboard
+     * copy in copyReport stays as secondary fallback only.
+     */
+    private boolean shareLogFile(String report, String filename) {
+        try {
+            File dir = LogFileProvider.sharedDir(this);
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File[] old = dir.listFiles();
+            if (old != null) {
+                for (File f : old) {
+                    if (!f.getName().equals(filename)) f.delete();
+                }
+            }
+            File file = new File(dir, filename);
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(report.getBytes(StandardCharsets.UTF_8));
+            }
+            Uri uri = LogFileProvider.uriFor(filename);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, filename);
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(send, "Share ColdTune log"));
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Save the report as a timestamped .log file. Primary location
+     * is public Downloads/ColdTune via MediaStore (Android 13, no
+     * storage permission needed for our own files). Fallback is the
+     * app external files Download/ColdTune folder. Returns the
+     * display location, or null if both fail. No share sheet.
+     */
+    private String saveReportLog(String report, String filename) {
+        byte[] bytes = report.getBytes(StandardCharsets.UTF_8);
+        Uri uri = null;
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH,
+                    Environment.DIRECTORY_DOWNLOADS + "/ColdTune");
+            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = getContentResolver().insert(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+            if (uri != null) {
+                try (OutputStream out =
+                             getContentResolver().openOutputStream(uri)) {
+                    if (out == null) throw new IllegalStateException(
+                            "no output stream");
+                    out.write(bytes);
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+                return "Downloads/ColdTune/" + filename;
+            }
+        } catch (Exception e) {
+            if (uri != null) {
+                try { getContentResolver().delete(uri, null, null); }
+                catch (Exception ignored) { }
+            }
+        }
+        try {
+            File dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (dir == null) dir = getExternalFilesDir(null);
+            if (dir == null) return null;
+            File folder = new File(dir, "ColdTune");
+            if (!folder.exists() && !folder.mkdirs()) return null;
+            File file = new File(folder, filename);
+            try (FileOutputStream out = new FileOutputStream(file)) {
+                out.write(bytes);
+            }
+            return file.getAbsolutePath();
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -3082,7 +4164,7 @@ public class MainActivity extends Activity {
         cardsLp.topMargin = dp(18);
         String[][] cardData = {
                 {"Cold modes", "Cold, Balanced,\nPerformance, Stock"},
-                {"M1 / M2 panel", "Fan, LED and\nbrightness in game"},
+                {"Quick panel", "M1/M2 or L3+R3\ninside your game"},
                 {"Safe by design", "Only lowers limits,\nverified readback"}};
         int[] cardIcons = {Icons.SNOW, Icons.PANEL, Icons.SHIELD};
         int[] cardColors = {Theme.accent(), Theme.accent2(), Theme.accent()};
@@ -3141,9 +4223,9 @@ public class MainActivity extends Activity {
         step.addView(sub, subLp);
 
         String[][] rows = {
-                {"Display over other apps", "Shows the M1/M2 quick panel over your game"},
+                {"Display over other apps", "Shows the quick panel over your game"},
                 {"Accessibility · Quick Panel",
-                        "Listens only for M1/M2 buttons. Never reads your screen"},
+                        "Listens only for panel buttons. Never reads your screen"},
                 {"Modify system settings", "Brightness slider in the panel"},
                 {"Notifications", "Shows the active mode with Restore Stock"}};
         int[] rowIcons = {Icons.LAYERS, Icons.ACCESS, Icons.SUN, Icons.BELL};
@@ -3194,7 +4276,7 @@ public class MainActivity extends Activity {
         continueBtn.setOnClickListener(v -> {
             if (QuickPanel.ready(this)) goSetupStep(3);
             else Toast.makeText(this, "Display over other apps and Accessibility "
-                    + "are needed for the M1/M2 panel. The other two are optional.",
+                    + "are needed for the quick panel. The other two are optional.",
                     Toast.LENGTH_LONG).show();
         });
         footer.addView(continueBtn, new LinearLayout.LayoutParams(dp(196), dp(46)));
@@ -3215,8 +4297,8 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         titleLp.topMargin = dp(22);
         step.addView(title, titleLp);
-        TextView desc = multiText("Press M1 or M2 in any game to open the panel.\n"
-                + "Pick Cold for the coolest ride, Stock anytime to go back.",
+        TextView desc = multiText("Press M1/M2 or both sticks L3+R3 in any game.\n"
+                + "A floating button is optional in Settings.",
                 15.5f, Theme.muted(), false, 2);
         desc.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
@@ -3363,6 +4445,7 @@ public class MainActivity extends Activity {
         if (themeSheet != null) themeSheet.setVisibility(View.INVISIBLE);
         if (aboutSheet != null) aboutSheet.setVisibility(View.INVISIBLE);
             if (updateSheet != null) updateSheet.setVisibility(View.INVISIBLE);
+            if (shieldSheet != null) shieldSheet.setVisibility(View.INVISIBLE);
         if (settingsScrim != null) settingsScrim.setVisibility(View.GONE);
         sheetOpen = false;
         sheetAnimating = false;
