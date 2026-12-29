@@ -4,6 +4,36 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.2-updater-ranking-fix-test (tester build, not published)
+
+versionCode: 67
+
+- Updater no longer offers the old v1.1.1-beta-op3-fix over
+  v1.0.2-beta (Kenjiro, 2026-12-28 20:25: update available said
+  v1.1.1 beta op3 fix). Cause: that release's notes carry no
+  versionCode, so it fell back to name comparison and 1.1.1
+  looked newer than 1.0.2, even though its build is code 51 and
+  v1.0.2-beta is code 65. Now versionCode in the notes ranks
+  first across all releases: the highest coded release is the
+  update, semantic version is only a fallback for uncoded
+  releases that no coded release proves older (published after
+  the highest coded release with a higher version). Verified
+  against the live release list: v1.0.1 code 56, v1.1.1-beta
+  no code, v1.0.2-beta code 65.
+
+## Changelog — v1.0.2-log-format-test (tester build, not published)
+
+versionCode: 66
+
+- Copy report is now a proper log (Kenjiro, 2026-12-28 20:22:
+  "Logs should be in a log format"). Every line is
+  `yyyy-MM-dd HH:mm:ss.SSS L/Tag: key=value ...` (logcat style:
+  I info, W warning, E error, D debug), grouped in sections
+  DEVICE / LIMITS / BATTERY / ACTION LOG / FPS / WATCHDOG /
+  SCRIPT LOG. No prose paragraphs; multi-line entries become
+  one log line each; old persisted "[HH:mm:ss]" entries are
+  normalized at report time. All evidence kept.
+
 ## Changelog — v1.0.2-desired-mode-fix-test (tester build, not published)
 
 versionCode: 65

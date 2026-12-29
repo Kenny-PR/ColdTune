@@ -222,42 +222,41 @@ final class RevivalWatchdog {
      *  never launched. */
     static String reportSection(Context ctx) {
         StringBuilder sb = new StringBuilder();
-        sb.append("\n-- Revival watchdog --\n");
+        String ts = LogFmt.now();
+        sb.append(LogFmt.section("WATCHDOG"));
         File dir = dir(ctx);
         if (dir == null) {
-            sb.append("files dir unavailable\n");
+            sb.append(ts).append(" E/Watchdog: filesDir=unavailable\n");
             return sb.toString();
         }
-        sb.append("needed (panel/guard)=").append(RestartReceiver.needed(ctx))
+        sb.append(ts).append(" I/Watchdog: needed=").append(RestartReceiver.needed(ctx))
                 .append(" enabledFile=").append(new File(dir, ENABLED_NAME).exists())
                 .append(" stopFile=").append(new File(dir, STOP_NAME).exists())
                 .append(" script=").append(new File(dir, SCRIPT_NAME).exists())
                 .append('\n');
         String pid = readText(new File(dir, PID_NAME)).trim();
-        sb.append("watchdog pid file=").append(pid.isEmpty() ? "(none)" : pid)
-                .append('\n');
+        sb.append(ts).append(" I/Watchdog: pid=")
+                .append(pid.isEmpty() ? "none" : pid).append('\n');
         File heartbeat = new File(dir, HEARTBEAT_NAME);
         long ageS = heartbeat.exists()
                 ? (System.currentTimeMillis() - heartbeat.lastModified()) / 1000
                 : -1;
-        sb.append("heartbeat file age=").append(ageS).append(" s\n");
         File wbeat = new File(dir, "revival-watchdog.beat");
         long wageS = wbeat.exists()
                 ? (System.currentTimeMillis() - wbeat.lastModified()) / 1000
                 : -1;
-        sb.append("watchdog own heartbeat age=").append(wageS)
-                .append(" s (stale >20 s = wedged, next launch takes over)\n");
+        sb.append(ts).append(" I/Watchdog: heartbeatAgeS=").append(ageS)
+                .append(" ownHeartbeatAgeS=").append(wageS)
+                .append(" staleThresholdS=20\n");
         if (Build.VERSION.SDK_INT >= 31) {
             AlarmManager am = (AlarmManager)
                     ctx.getSystemService(Context.ALARM_SERVICE);
-            sb.append("exact alarm granted=")
-                    .append(am != null && am.canScheduleExactAlarms())
-                    .append(" (fallback is inexact window unless granted)\n");
+            sb.append(ts).append(" I/Watchdog: exactAlarmGranted=")
+                    .append(am != null && am.canScheduleExactAlarms()).append('\n');
         }
         File log = new File(dir, LOG_NAME);
-        sb.append("-- ").append(LOG_NAME).append(" (last lines) --\n");
         if (!log.exists()) {
-            sb.append("(no watchdog log yet: script has not run)\n");
+            sb.append(ts).append(" W/Watchdog: log=absent scriptHasNotRun=true\n");
             return sb.toString();
         }
         try (BufferedReader br = new BufferedReader(new InputStreamReader(
@@ -266,12 +265,14 @@ final class RevivalWatchdog {
             String line;
             while ((line = br.readLine()) != null) lines.add(line);
             int from = Math.max(0, lines.size() - 40);
+            StringBuilder tail = new StringBuilder();
             for (int i = from; i < lines.size(); i++) {
-                sb.append(lines.get(i)).append('\n');
+                tail.append(lines.get(i)).append('\n');
             }
+            sb.append(LogFmt.normalize(tail.toString(), "Watchdog"));
         } catch (Exception e) {
-            sb.append("not readable (").append(e.getClass().getSimpleName())
-                    .append(")\n");
+            sb.append(ts).append(" E/Watchdog: log unreadable=")
+                    .append(e.getClass().getSimpleName()).append('\n');
         }
         return sb.toString();
     }

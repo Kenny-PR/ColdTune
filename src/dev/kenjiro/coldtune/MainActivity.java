@@ -1820,7 +1820,7 @@ public class MainActivity extends Activity {
                 }));
 
         content.addView(settingsRow("About ColdTune",
-                "Version 1.0.2-desired-mode-fix-test · Created by Kenny-PR", chevronIcon(),
+                "Version 1.0.2-updater-ranking-fix-test · Created by Kenny-PR", chevronIcon(),
                 () -> togglePanel(aboutSheet, gearBtn)));
 
         settingsCloseBtn = new Button(this);
@@ -2226,7 +2226,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2-desired-mode-fix-test · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2-updater-ranking-fix-test · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -2565,9 +2565,7 @@ public class MainActivity extends Activity {
 
     private void logAction(String line) {
         synchronized (actionLog) {
-            actionLog.append('[')
-                    .append(new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()))
-                    .append("] ").append(line).append('\n');
+            actionLog.append(LogFmt.lines(line));
             TuneEngine.saveActionLog(this, actionLog.toString());
         }
     }
@@ -2679,7 +2677,7 @@ public class MainActivity extends Activity {
                 ? persisted : persisted + local;
         if (merged.isEmpty()) merged = local;
         String report = ModeController.english(
-                TuneEngine.buildReport(this, merged + "\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()));
+                TuneEngine.buildReport(this, merged + "\n==== FPS ====\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()));
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("ColdTune report", report));

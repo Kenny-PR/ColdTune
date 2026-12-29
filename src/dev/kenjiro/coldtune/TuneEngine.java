@@ -1981,105 +1981,115 @@ public final class TuneEngine {
     // ---------- report ----------
 
     public static String buildReport(Context ctx, String actionLog) {
+        // Proper log format (Kenjiro, 2026-12-28): every line is
+        // "yyyy-MM-dd HH:mm:ss.SSS L/Tag: key=value ...", grouped
+        // in sections, no prose. All evidence kept.
         StringBuilder sb = new StringBuilder();
         State s = loadState(ctx);
         Detection d = detect(ctx, s);
-        sb.append("ColdTune MVP 4 modos + diagnóstico\n");
-        sb.append("Fecha: ").append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-                .format(new Date())).append('\n');
-        sb.append("Fabricante: ").append(Build.MANUFACTURER).append('\n');
-        sb.append("Modelo: ").append(Build.MODEL).append('\n');
-        sb.append("Device: ").append(Build.DEVICE).append('\n');
-        sb.append("Android: ").append(Build.VERSION.RELEASE)
-                .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
-        sb.append("ro.soc.model: ").append(getProp("ro.soc.model")).append('\n');
-        sb.append(probePServer()).append('\n');
+        String ts = LogFmt.now();
+        sb.append(LogFmt.section("DEVICE").substring(1));
+        sb.append(ts).append(" I/Device: manufacturer=").append(Build.MANUFACTURER)
+                .append(" model=").append(Build.MODEL)
+                .append(" device=").append(Build.DEVICE)
+                .append(" android=").append(Build.VERSION.RELEASE)
+                .append(" sdk=").append(Build.VERSION.SDK_INT)
+                .append(" soc=").append(getProp("ro.soc.model")).append('\n');
+        sb.append(ts).append(" I/Device: ").append(probePServer()).append('\n');
         Thermal.Reading tr = Thermal.read(ctx);
-        sb.append("Temperature source: ").append(tr == null ? "none" : tr.label + " " + tr.text()).append('\n');
-        sb.append("Estado detectado: ").append(d.kind)
-                .append(d.mode >= 0 ? " (" + MODE_NAMES[d.mode] + ")" : "")
-                .append(d.detail.isEmpty() ? "" : " — " + d.detail).append('\n');
-        sb.append("Modo activo persistido: ")
-                .append(s.activeModeId.isEmpty() ? "(ninguno)" : s.activeModeId).append('\n');
-        sb.append("Policies discovered: ")
+        sb.append(ts).append(" I/Thermal: source=")
+                .append(tr == null ? "none" : tr.label + " value=" + tr.text())
+                .append('\n');
+        sb.append(ts).append(" I/Mode: detected=").append(d.kind)
+                .append(d.mode >= 0 ? " mode=" + MODE_NAMES[d.mode] : "")
+                .append(d.detail.isEmpty() ? "" : " detail=" + d.detail)
+                .append(" persisted=")
+                .append(s.activeModeId.isEmpty() ? "none" : s.activeModeId)
+                .append('\n');
+        sb.append(ts).append(" I/Mode: policies=")
                 .append(Arrays.toString(discoveredPolicies())).append('\n');
-        sb.append("Originales registrados: ");
+        sb.append(ts).append(" I/Mode: originals=");
         if (s.hasOriginals) {
             for (int i = 0; i < policyCount(); i++)
                 sb.append(policies()[i]).append('=').append(s.originals[i*2])
                         .append('/').append(s.originals[i*2+1]).append(' ');
             sb.append("GPU=").append(s.originals[6]);
-        } else sb.append("no");
-        sb.append('\n');
-        sb.append("Permisos originales: ");
+        } else sb.append("none");
+        sb.append(" originalModes=");
         if (s.hasOriginalModes) {
             for (int i = 0; i < policyCount() * 2; i++)
                 sb.append(octal(s.originalModes[i])).append(' ');
-        } else sb.append("no");
+        } else sb.append("none");
         sb.append('\n');
 
         Snapshot sn = readSnapshot(ctx);
         long[][] vals = sn.vals;
         int[] modes = sn.modes;
-        sb.append("Lectura de límites: ")
-                .append(sn.privileged ? "privilegiada vía PServer" : "directa").append('\n');
-        sb.append("\n-- Límites actuales --\n");
+        sb.append(LogFmt.section("LIMITS"));
+        sb.append(ts).append(" I/Limits: read=")
+                .append(sn.privileged ? "privileged-pserver" : "direct").append('\n');
         for (int i = 0; i < policyCount(); i++) {
             String base = CPUFREQ_DIR + "/" + policies()[i];
-            sb.append(policies()[i]).append(" (").append(clusterNames()[i]).append(")")
+            sb.append(ts).append(" I/Limits: ").append(policies()[i])
+                    .append(" cluster=").append(clusterNames()[i])
                     .append(" related=").append(sn.related[i] != null ? sn.related[i]
                         : readFile(base + "/related_cpus").display())
                     .append(" min=").append(vals[i][0])
                     .append(" cur=").append(vals[i][2])
                     .append(" max=").append(vals[i][1])
-                    .append(" modos=").append(octal(modes[i * 2]))
+                    .append(" modes=").append(octal(modes[i * 2]))
                     .append('/').append(octal(modes[i * 2 + 1]))
                     .append(" governor=").append(sn.governors[i] != null ? sn.governors[i]
                         : readFile(base + "/scaling_governor").display())
                     .append(" avail=").append(sn.avail[i] != null ? sn.avail[i] : "unreadable")
                     .append('\n');
         }
-        sb.append("GPU clk=").append(vals[3][0]).append(" max=").append(vals[3][1])
-                .append(" pasos=").append(sn.gpuAvail != null ? sn.gpuAvail
+        sb.append(ts).append(" I/Limits: gpu clk=").append(vals[3][0])
+                .append(" max=").append(vals[3][1])
+                .append(" steps=").append(sn.gpuAvail != null ? sn.gpuAvail
                         : readFile(KGSL_DIR + "/gpu_available_frequencies").display())
                 .append('\n');
 
-        sb.append("\n-- Batería --\n");
+        sb.append(LogFmt.section("BATTERY"));
         try {
             Intent batt = ctx.registerReceiver(null,
                     new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             if (batt != null) {
-                sb.append("nivel=").append(batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1))
+                sb.append(ts).append(" I/Battery: level=")
+                        .append(batt.getIntExtra(BatteryManager.EXTRA_LEVEL, -1))
                         .append('/').append(batt.getIntExtra(BatteryManager.EXTRA_SCALE, -1))
-                        .append(" temperatura=")
+                        .append(" tempC=")
                         .append(batt.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) / 10.0)
-                        .append(" °C voltaje=")
+                        .append(" voltageMv=")
                         .append(batt.getIntExtra(BatteryManager.EXTRA_VOLTAGE, -1))
-                        .append(" mV\n");
+                        .append('\n');
             }
         } catch (Exception ignored) { }
         try {
             String fan = Settings.System.getString(ctx.getContentResolver(), "fan_mode");
-            sb.append("fan_mode (solo lectura): ").append(fan == null ? "(no presente)" : fan)
-                    .append('\n');
+            sb.append(ts).append(" I/Fan: fan_mode=")
+                    .append(fan == null ? "absent" : fan).append('\n');
         } catch (Exception ignored) { }
 
-        sb.append("\n-- Registro de acciones (app) --\n");
+        sb.append(LogFmt.section("ACTION LOG"));
         String logText = actionLog;
         if (logText == null || logText.isEmpty()) {
             logText = prefs(ctx).getString("lastActionLog", "");
         }
-        sb.append(logText == null || logText.isEmpty()
-                ? "Todavía no se ha aplicado ningún modo en esta instalación.\n" : logText);
+        if (logText == null || logText.trim().isEmpty()) {
+            sb.append(ts).append(" I/ColdTune: actionLog=empty\n");
+        } else {
+            sb.append(LogFmt.normalize(logText, "ColdTune"));
+        }
         sb.append(RevivalWatchdog.reportSection(ctx));
 
         File dir = filesDir(ctx);
         if (dir != null) {
-            sb.append("\n-- result.log de los scripts (últimas líneas) --\n");
+            sb.append(LogFmt.section("SCRIPT LOG"));
             try {
                 File logFile = new File(dir, "result.log");
                 if (!logFile.exists()) {
-                    sb.append("(todavía no existe)\n");
+                    sb.append(ts).append(" W/Script: result.log=absent\n");
                 } else {
                     List<String> lines = new ArrayList<>();
                     try (BufferedReader br = new BufferedReader(new InputStreamReader(
@@ -2088,15 +2098,19 @@ public final class TuneEngine {
                         while ((line = br.readLine()) != null) lines.add(line);
                     }
                     int from = Math.max(0, lines.size() - 80);
+                    StringBuilder tail = new StringBuilder();
                     for (int i = from; i < lines.size(); i++) {
-                        sb.append(lines.get(i)).append('\n');
+                        tail.append(lines.get(i)).append('\n');
                     }
+                    sb.append(LogFmt.normalize(tail.toString(), "Script"));
                 }
             } catch (Exception e) {
-                sb.append("no legible (").append(e.getClass().getSimpleName()).append(")\n");
+                sb.append(ts).append(" E/Script: result.log unreadable=")
+                        .append(e.getClass().getSimpleName()).append('\n');
             }
         }
-        sb.append("\nProtocolo PServer estudiado de ClusterTune (MIT).\n");
+        sb.append(LogFmt.section("END"));
+        sb.append(ts).append(" I/ColdTune: pserverProtocol=ClusterTune-MIT\n");
         return sb.toString();
     }
 

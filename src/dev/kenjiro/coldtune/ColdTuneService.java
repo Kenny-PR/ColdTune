@@ -734,9 +734,7 @@ public class ColdTuneService extends Service {
                         if (!prev.endsWith("\n")) actionLog.append('\n');
                     }
                 }
-                actionLog.append('[')
-                        .append(LOG_TIME.format(new Date()))
-                        .append("] ").append(line).append('\n');
+                actionLog.append(LogFmt.lines(line));
                 capActionLogLocked();
                 TuneEngine.saveActionLog(this, actionLog.toString());
             }

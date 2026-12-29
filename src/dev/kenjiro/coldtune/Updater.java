@@ -24,6 +24,8 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -188,19 +190,16 @@ final class Updater {
         try { return Integer.parseInt(s); } catch (Exception e) { return 0; }
     }
 
-    /** Strictly newer than installed? versionCode in notes wins. */
-    static boolean isNewer(Context ctx, Release r) {
-        if (r.notesVersionCode > 0
-                && r.notesVersionCode != installedVersionCode(ctx)) {
-            return r.notesVersionCode > installedVersionCode(ctx);
-        }
-        return compareVersions(r.displayVersion(),
-                installedVersionName(ctx)) > 0;
-    }
-
-    /** Rank releases: explicit versionCode first (v1.0.1 code 54
-     *  beats 1.1.1-beta/1.2.0-test names with lower codes), then
-     *  semantic version. */
+    /**
+     * Rank releases across the whole list: an explicit versionCode
+     * in the notes always beats a release without one, and a higher
+     * versionCode always beats a lower one. Semantic version is
+     * only the tie-break / fallback. This matters because the
+     * v1.1.1-beta-op3-fix notes carry no versionCode: by name alone
+     * 1.1.1 looks newer than v1.0.2-beta, but its build (code 51)
+     * is older than v1.0.2-beta (code 65), so it must never rank
+     * above a coded release (Kenjiro, 2026-12-28 20:25).
+     */
     static int rank(Release a, Release b) {
         if (a.notesVersionCode > 0 && b.notesVersionCode > 0
                 && a.notesVersionCode != b.notesVersionCode) {
@@ -209,6 +208,75 @@ final class Updater {
         if (a.notesVersionCode > 0 && b.notesVersionCode <= 0) return 1;
         if (b.notesVersionCode > 0 && a.notesVersionCode <= 0) return -1;
         return compareVersions(a.displayVersion(), b.displayVersion());
+    }
+
+    /** Highest-ranked release on the channel, or null if none. */
+    static Release bestRelease(List<Release> releases) {
+        Release best = null;
+        for (Release r : releases) {
+            if (best == null || rank(r, best) > 0) best = r;
+        }
+        return best;
+    }
+
+    /**
+     * Pick the one update to offer, or null when up to date.
+     * versionCode in the notes decides first, across ALL releases:
+     * the highest coded release is the update when its code is
+     * above the installed code (equal code only as a same-signed
+     * release replacing a test build, by name). A release with no
+     * versionCode in its notes is a semantic-version fallback
+     * only, and only when no coded release proves it older: if a
+     * coded release exists, an uncoded one counts only when it was
+     * published after that coded release and its version is higher
+     * than the coded one's. That keeps v1.1.1-beta-op3-fix (no
+     * code, published before v1.0.2-beta code 65) from ever being
+     * offered over code 65, while a future release that forgets
+     * the versionCode line can still be offered.
+     */
+    static Release pickUpdate(List<Release> releases,
+                              long installedCode,
+                              String installedName) {
+        Release bestCoded = null;
+        for (Release r : releases) {
+            if (r.notesVersionCode > 0
+                    && (bestCoded == null || rank(r, bestCoded) > 0)) {
+                bestCoded = r;
+            }
+        }
+        if (bestCoded != null) {
+            if (bestCoded.notesVersionCode > installedCode) {
+                return bestCoded;
+            }
+            if (bestCoded.notesVersionCode == installedCode
+                    && compareVersions(bestCoded.displayVersion(),
+                            installedName) > 0) {
+                return bestCoded;
+            }
+        }
+        // Semantic-version fallback for uncoded releases only.
+        Release bestUncoded = null;
+        for (Release r : releases) {
+            if (r.notesVersionCode > 0) continue;
+            if (compareVersions(r.displayVersion(), installedName) <= 0) {
+                continue;
+            }
+            if (bestCoded != null) {
+                boolean afterCoded = r.publishedAt != null
+                        && bestCoded.publishedAt != null
+                        && r.publishedAt.compareTo(
+                                bestCoded.publishedAt) > 0;
+                if (!afterCoded
+                        || compareVersions(r.displayVersion(),
+                                bestCoded.displayVersion()) <= 0) {
+                    continue;
+                }
+            }
+            if (bestUncoded == null || rank(r, bestUncoded) > 0) {
+                bestUncoded = r;
+            }
+        }
+        return bestUncoded;
     }
 
     // ---------- check ----------
@@ -223,8 +291,7 @@ final class Updater {
                 String json = httpGet(app, API_URL);
                 JSONArray arr = new JSONArray(json);
                 boolean beta = betaChannel(app);
-                Release best = null;
-                Release bestNewer = null;
+                List<Release> releases = new ArrayList<>();
                 for (int i = 0; i < arr.length(); i++) {
                     JSONObject o = arr.getJSONObject(i);
                     if (o.optBoolean("draft", false)) continue;
@@ -232,18 +299,17 @@ final class Updater {
                     if (pre && !beta) continue;
                     Release r = parseRelease(o);
                     if (r.apkUrl.isEmpty()) continue;
-                    if (best == null || rank(r, best) > 0) best = r;
-                    if (isNewer(app, r)
-                            && (bestNewer == null || rank(r, bestNewer) > 0)) {
-                        bestNewer = r;
-                    }
+                    releases.add(r);
                 }
+                Release best = bestRelease(releases);
                 if (best == null) {
                     error = "No " + channelName(app).toLowerCase(Locale.US)
                             + " release with an APK was found on GitHub.";
                 } else {
                     latestTag = best.tag;
-                    found = bestNewer;
+                    found = pickUpdate(releases,
+                            installedVersionCode(app),
+                            installedVersionName(app));
                 }
             } catch (Exception e) {
                 error = friendlyError(e);

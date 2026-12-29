@@ -356,16 +356,13 @@ final class RamClear {
     /** Append to the persisted action log shown in Copy report. */
     private static synchronized void appendLog(Context ctx, String text) {
         try {
-            String stamp = new SimpleDateFormat("HH:mm:ss", Locale.US)
-                    .format(new Date());
             String prev = TuneEngine.loadActionLog(ctx);
             StringBuilder sb = new StringBuilder();
             if (prev != null && !prev.isEmpty()) sb.append(prev);
             if (sb.length() > 0 && sb.charAt(sb.length() - 1) != '\n') {
                 sb.append('\n');
             }
-            sb.append('[').append(stamp).append("] ").append(text)
-                    .append('\n');
+            sb.append(LogFmt.lines(text));
             String all = sb.toString();
             if (all.length() > 60000) {
                 all = all.substring(all.length() - 60000);
