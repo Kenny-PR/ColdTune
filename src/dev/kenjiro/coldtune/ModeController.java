@@ -186,6 +186,19 @@ public final class ModeController {
             {" para Efficiency", " for Efficiency"},
             {" para Performance", " for Performance"},
             {" para Prime", " for Prime"},
+            {"Aplicar rechazado: ", "Apply rejected: "},
+            {"muestra verificada en ", "sample verified in "},
+            {"muestra Stock verificada en ", "Stock sample verified in "},
+            {"muestra ", "sample "},
+            {" verificada en ", " verified in "},
+            {"persisted=frio", "persisted=Cold"},
+            {"persisted=equilibrado", "persisted=Balanced"},
+            {"persisted=rendimiento", "persisted=Performance"},
+            {"persisted=stock", "persisted=Stock"},
+            {"APPLY frio ", "APPLY Cold "},
+            {"APPLY equilibrado ", "APPLY Balanced "},
+            {"APPLY rendimiento ", "APPLY Performance "},
+            {"APPLY stock ", "APPLY Stock "},
     };
 
     /**

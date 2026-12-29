@@ -98,7 +98,7 @@ trigger can be turned on or off in Settings:
   and Android confirms every install.
 
 Current stable release: **v1.0.1** (versionCode: 56).
-Current beta: **v1.0.2-beta3** (versionCode: 79), with Memory Shield,
+Current beta: **v1.0.2-beta3** (versionCode: 80), with Memory Shield,
 gentler Cache Guard, organized Settings, panel triggers, a steadier
 FPS HUD, and Save log file.
 

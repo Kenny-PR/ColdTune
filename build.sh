@@ -18,7 +18,7 @@ mkdir -p build/res
   build/res/res.zip \
   --manifest AndroidManifest.xml \
   --min-sdk-version 31 --target-sdk-version 34 \
-  --version-code 79 --version-name 1.0.2-beta3
+  --version-code 80 --version-name 1.0.2-beta3
 
 javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d build/classes \
   src/dev/kenjiro/coldtune/LogFmt.java \

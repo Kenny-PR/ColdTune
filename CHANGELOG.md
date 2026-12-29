@@ -6,8 +6,11 @@ ColdTune was created because the AYN Odin2 Portal does not have a quick menu lik
 
 ## Changelog — v1.0.2-beta3 (pre-release)
 
-versionCode: 79
+versionCode: 80
 
+- English labels everywhere: CPU clusters now read
+  Efficiency / Performance / Prime in the app, panel, live
+  speeds, and log file.
 - Memory Shield (off by default, AYN Odin2 Portal only): helps
   Android close background apps before it closes your game or
   ColdTune in heavy games. Background apps may close sooner.

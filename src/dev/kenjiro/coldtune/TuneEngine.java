@@ -55,7 +55,7 @@ public final class TuneEngine {
 
     public static final String[] POLICIES = {"policy0", "policy3", "policy7"};
     public static final String[] RELATED = {"0 1 2", "3 4 5 6", "7"};
-    public static final String[] CLUSTER_NAMES = {"Eficiencia", "Rendimiento", "Prime"};
+    public static final String[] CLUSTER_NAMES = {"Efficiency", "Performance", "Prime"};
     public static final long[] FLOORS = {307200L, 499200L, 595200L};
 
     public static final int MODE_FRIO = 0;
@@ -67,12 +67,12 @@ public final class TuneEngine {
     public static final String AUTO_ID = "auto";
 
     public static final String[] MODE_IDS = {"frio", "equilibrado", "rendimiento", "stock"};
-    public static final String[] MODE_NAMES = {"Frío", "Equilibrado", "Rendimiento", "Stock"};
+    public static final String[] MODE_NAMES = {"Cold", "Balanced", "Performance", "Stock"};
     public static final String[] MODE_DESCS = {
-            "Máximo frío y batería. Juegos ligeros y retro.",
-            "Recomendado para la mayoría de juegos.",
-            "Más potencia, sigue por debajo de Stock.",
-            "Valores originales de AYN, sin límites de ColdTune."};
+            "Maximum cold and battery. Light and retro games.",
+            "Recommended for most games.",
+            "More power, still below Stock.",
+            "Original AYN values, no ColdTune limits."};
     /** caps[mode][policy], stock row unused (restore uses captured originals). */
     public static final long[][] MODE_CAPS = {
             {1459200L, 1785600L, 1843200L},
@@ -444,6 +444,14 @@ public final class TuneEngine {
     public static int modeIndex(String id) {
         for (int i = 0; i < MODE_IDS.length; i++) if (MODE_IDS[i].equals(id)) return i;
         return -1;
+    }
+
+    /** English display name for an internal mode id (ids stay stable
+     *  for saved state; they are never shown to the user). */
+    public static String modeDisplayName(String id) {
+        if (AUTO_ID.equals(id)) return "Auto";
+        int i = modeIndex(id == null ? "" : id);
+        return i >= 0 ? MODE_NAMES[i] : "none";
     }
 
     // ---------- read helpers (read-only) ----------
@@ -1332,7 +1340,7 @@ public final class TuneEngine {
     public static String buildApplyScript(String dirPath, String cpuBase, String gpuNode,
                                           int mode, State s) {
         StringBuilder sb = new StringBuilder(scriptHeader(dirPath));
-        sb.append("log \"APPLY ").append(MODE_IDS[mode]).append(" start id=$(id)\"\n");
+        sb.append("log \"APPLY ").append(MODE_NAMES[mode]).append(" start id=$(id)\"\n");
         // Floors first (unpin AYN min=max), then caps, then GPU (no chmod).
         for (int i = 0; i < policyCount(); i++) {
             sb.append(cpuWrite(cpuBase, policies()[i], "scaling_min_freq", floor(i),
@@ -1347,7 +1355,7 @@ public final class TuneEngine {
         }
         sb.append("write_plain ").append(gpuNode).append(' ')
                 .append(effectiveModeGpu(mode, s)).append(" apply-gpu\n");
-        sb.append("log \"APPLY ").append(MODE_IDS[mode]).append(" done\"\n");
+        sb.append("log \"APPLY ").append(MODE_NAMES[mode]).append(" done\"\n");
         return sb.toString();
     }
 
@@ -2036,7 +2044,7 @@ public final class TuneEngine {
                 .append(d.mode >= 0 ? " mode=" + MODE_NAMES[d.mode] : "")
                 .append(d.detail.isEmpty() ? "" : " detail=" + d.detail)
                 .append(" persisted=")
-                .append(s.activeModeId.isEmpty() ? "none" : s.activeModeId)
+                .append(s.activeModeId.isEmpty() ? "none" : modeDisplayName(s.activeModeId))
                 .append('\n');
         sb.append(ts).append(" I/Mode: policies=")
                 .append(Arrays.toString(discoveredPolicies())).append('\n');
