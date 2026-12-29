@@ -291,11 +291,24 @@ public final class TuneEngine {
         return ctx.getExternalFilesDir(null);
     }
 
+    /** Prime cpuinfo_max 3187200 is a boot Stock variant, never a
+     *  restore target: normalize any recorded 3.19 GHz original (older
+     *  builds/state files) down to AYN's 2956800 Stock cap. */
+    public static boolean normalizePrimeOriginal(State s) {
+        if (!isOp3() && s.originals[5] == STOCK_PRIME_ALT) {
+            s.originals[5] = STOCK_CAPS[2];
+            if (s.originals[4] > STOCK_CAPS[2]) s.originals[4] = STOCK_CAPS[2];
+            return true;
+        }
+        return false;
+    }
+
     public static State loadState(Context ctx) {
         State s = new State();
         SharedPreferences p = prefs(ctx);
         for (int i = 0; i < 7; i++) s.originals[i] = p.getLong("orig" + i, -1);
         for (int i = 0; i < 6; i++) s.originalModes[i] = p.getInt("origMode" + i, -1);
+        normalizePrimeOriginal(s);
         s.hasOriginals = originalsValid(s);
         s.hasOriginalModes = originalModesValid(s);
         s.activeModeId = p.getString("activeMode", "");
@@ -336,6 +349,7 @@ public final class TuneEngine {
                     }
                 }
             }
+            normalizePrimeOriginal(s);
             s.hasOriginals = originalsValid(s);
             s.hasOriginalModes = originalModesValid(s);
             return s;
@@ -344,22 +358,65 @@ public final class TuneEngine {
         }
     }
 
+    /** Caps tuple looks like a ColdTune manual/Auto profile (exact, or
+     *  at least two CPU caps from the same profile). Such a tuple must
+     *  never be recorded as Stock originals: Kenjiro report 2026-12-28
+     *  19:57 had originals 1785/2323/2227 MHz + GPU 615 (Performance
+     *  caps mixed with an Auto-step prime cap), which then clamped
+     *  effective Performance caps and made exact Performance caps
+     *  classify UNKNOWN. A single AYN intermediate cap (e.g. Portal
+     *  policy3 2.71 GHz, other caps Stock, GPU 680) is not mode-like
+     *  and remains a legitimate captured baseline. */
+    private static boolean capsModeLike(long[] caps, long gpu) {
+        if (!isOp3()) {
+            for (int m = 0; m < 3; m++) {
+                int same = 0;
+                for (int i = 0; i < 3; i++) if (caps[i] == MODE_CAPS[m][i]) same++;
+                if (same >= 2) return true;
+            }
+            for (int step = 0; step < AutoFps.LADDER_CAPS.length; step++) {
+                int same = 0;
+                for (int i = 0; i < 3; i++)
+                    if (caps[i] == AutoFps.LADDER_CAPS[step][i]) same++;
+                if (same >= 2) return true;
+            }
+            return false;
+        }
+        for (int m = 0; m < 3; m++) {
+            long[] mc = modeCaps(m);
+            if (caps[0] == mc[0] && caps[1] == mc[1]) return true;
+        }
+        return false;
+    }
+    private static long[] originalCaps(State s) {
+        long[] caps = new long[policyCount()];
+        for (int i = 0; i < policyCount(); i++) caps[i] = s.originals[i * 2 + 1];
+        return caps;
+    }
     public static boolean originalsValid(State s) {
-        for (int i = 0; i < policyCount(); i++)
-            if (s.originals[i * 2] <= 0 || s.originals[i * 2 + 1] <= 0) return false;
-        return s.originals[6] > 0;
+        for (int i = 0; i < policyCount(); i++) {
+            long min = s.originals[i * 2], max = s.originals[i * 2 + 1];
+            if (min <= 0 || max <= 0 || min > max || max > stockCaps()[i]) return false;
+        }
+        if (s.originals[6] <= 0 || s.originals[6] > stockGpu()) return false;
+        // Portal 2 Stock GPU is known exactly: a recorded GPU below
+        // 680 MHz is a mode/Auto leftover, not Stock originals.
+        if (!isOp3() && s.originals[6] != STOCK_GPU) return false;
+        if (capsModeLike(originalCaps(s), s.originals[6])) return false;
+        return true;
     }
     public static boolean originalModesValid(State s) {
         for (int i = 0; i < policyCount() * 2; i++)
-            if (s.originalModes[i] < 0) return false;
+            if (s.originalModes[i] < 0 || s.originalModes[i] > 0777) return false;
         return true;
     }
     public static void persistState(Context ctx, State s) {
+        normalizePrimeOriginal(s); // never record 3.19 GHz as Stock
         SharedPreferences.Editor ed = prefs(ctx).edit();
         for (int i = 0; i < 7; i++) ed.putLong("orig" + i, s.originals[i]);
         for (int i = 0; i < 6; i++) ed.putInt("origMode" + i, s.originalModes[i]);
         ed.putString("activeMode", s.activeModeId == null ? "" : s.activeModeId);
-        ed.apply();
+        ed.commit(); // synchronous: revival kill must not lose originals
         try {
             File dir = filesDir(ctx);
             if (dir == null) return;
@@ -371,8 +428,15 @@ public final class TuneEngine {
                     .append(s.originalModes[i]).append('\n');
             sb.append("activeMode=").append(s.activeModeId == null ? "" : s.activeModeId)
                     .append('\n');
-            try (FileOutputStream out = new FileOutputStream(new File(dir, "state.txt"))) {
+            File tmp = new File(dir, "state.txt.tmp");
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(new File(dir, "state.txt"))) {
+                try (FileOutputStream out = new FileOutputStream(new File(dir, "state.txt"))) {
+                    out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+                }
             }
         } catch (Exception ignored) { }
     }
@@ -791,6 +855,20 @@ public final class TuneEngine {
      */
     public static int matchMode(long[][] vals) { return matchMode(vals, null); }
     public static int matchMode(long[][] vals, State st) {
+        // Exact profile caps classify first, regardless of mins (QoS
+        // votes) and regardless of recorded originals: corrupted
+        // originals must never clamp the expected caps away from the
+        // real readback (Performance 1785/2323/2476 + GPU 615 read
+        // UNKNOWN when originals held prime max 2227).
+        for (int m = 0; m < 3; m++) {
+            boolean ok = vals[3][1] == modeGpu(m);
+            long[] caps = modeCaps(m);
+            for (int i = 0; i < policyCount() && ok; i++)
+                if (vals[i][1] != caps[i]) ok = false;
+            if (ok) return m;
+        }
+        // Baseline-clamped profiles (OP3/AYN intermediate baseline):
+        // effective caps only lower from the captured baseline.
         for (int m = 0; m < 3; m++) {
             boolean ok = vals[3][1] == effectiveModeGpu(m, st);
             long[] caps = effectiveModeCaps(m, st);
@@ -801,6 +879,20 @@ public final class TuneEngine {
             if (ok) return m;
         }
         return -1;
+    }
+    private static int exactAutoStep(long[][] vals) {
+        for (int step = 0; step < AutoFps.LADDER_CAPS.length; step++) {
+            boolean ok = vals[3][1] == AutoFps.LADDER_GPU[step];
+            for (int i = 0; i < 3 && ok; i++)
+                if (vals[i][1] != AutoFps.LADDER_CAPS[step][i]) ok = false;
+            if (ok) return step;
+        }
+        return -1;
+    }
+    private static boolean snapshotModeLike(Snapshot sn) {
+        long[] caps = new long[policyCount()];
+        for (int i = 0; i < policyCount(); i++) caps[i] = sn.vals[i][1];
+        return capsModeLike(caps, sn.vals[3][1]);
     }
 
     /** Stock caps exactly (prime 2956800 or boot cpuinfo_max 3187200). */
@@ -830,26 +922,51 @@ public final class TuneEngine {
      *  the Stock restore baseline and ColdTune only lowers from it
      *  (effective caps/Auto clamp to the baseline), so there is no
      *  UNKNOWN lockout and Stock restores exactly what was found. */
+    public static final String PORTAL_GPU_STEPS =
+            "680000000 615000000 550000000 475000000 401000000 348000000 "
+            + "295000000 220000000 124800000";
     private static boolean coherentBaselineLike(Snapshot sn) {
         if (!tuningSupported()) return false;
-        if (matchMode(sn.vals) >= 0) return false;
+        // Exact Stock caps (incl. prime 3187200 boot variant) are Stock
+        // by definition: unreadable/odd mins or tables must not reject.
+        if (stockCaps(sn.vals)) return true;
+        if (matchMode(sn.vals) >= 0 || snapshotModeLike(sn)) return false;
+        // Caps are authoritative. Unreadable mins/tables/related (post-
+        // reboot 0660 nodes, PServer readback timeout under RAM pressure,
+        // revival) must not turn coherent caps into UNKNOWN/Unregistered:
+        // preflight still guards every write with full tables.
         if (sn.vals[3][1] <= 0 || sn.vals[3][1] > stockGpu()
                 || !listContains(sn.gpuAvail != null ? sn.gpuAvail
-                        : (isOp3() ? OP3_GPU_STEPS : null),
+                        : (isOp3() ? OP3_GPU_STEPS : PORTAL_GPU_STEPS),
                         sn.vals[3][1])) return false;
         for (int i = 0; i < policyCount(); i++) {
             long cap = sn.vals[i][1];
             long capLimit = stockCaps()[i];
             if (!isOp3() && i == 2) capLimit = STOCK_PRIME_ALT;
-            if (sn.vals[i][0] <= 0 || cap <= 0
-                    || sn.vals[i][0] > cap
-                    || cap > capLimit
-                    || (!listContains(sn.avail[i], cap)
+            long floor = floor(i);
+            if (cap <= 0 || cap > capLimit
+                    || (floor > 0 && floor != Long.MAX_VALUE && cap < floor)
+                    || (sn.vals[i][0] > 0 && sn.vals[i][0] > cap)
+                    || (sn.avail[i] != null && !listContains(sn.avail[i], cap)
                         && cap != STOCK_PRIME_ALT)) return false;
-            String rel = sn.related[i] != null
-                    ? sn.related[i].trim().replaceAll("\\s+", " ") : "";
-            if (!rel.isEmpty() && !relatedExpected()[i].equals(rel)) return false;
         }
+        return true;
+    }
+    /** Recovery originals when exact mode caps are found but recorded
+     *  originals were lost (kill mid-persist/update). Portal 2 hardware
+     *  Stock is known exactly; OP3 baseline is not, so OP3 only gets
+     *  mode classification, never invented Stock. */
+    private static boolean recoverOriginalsForMode(State s, Snapshot sn) {
+        if (isOp3() || (s.hasOriginals && originalsValid(s))) return false;
+        for (int i = 0; i < policyCount(); i++) {
+            s.originals[i * 2] = FLOORS[i];
+            s.originals[i * 2 + 1] = STOCK_CAPS[i];
+            s.originalModes[i * 2] = sn.modes[i * 2] >= 0 ? sn.modes[i * 2] : 0444;
+            s.originalModes[i * 2 + 1] = sn.modes[i * 2 + 1] >= 0 ? sn.modes[i * 2 + 1] : 0444;
+        }
+        s.originals[6] = STOCK_GPU;
+        s.hasOriginals = true;
+        s.hasOriginalModes = true;
         return true;
     }
     private static boolean op3BaselineLike(Snapshot sn) {
@@ -857,6 +974,34 @@ public final class TuneEngine {
     }
     private static boolean stockLike(Snapshot sn) {
         return coherentBaselineLike(sn);
+    }
+
+    /** Recover/refresh originals from exact Stock caps: caps recorded
+     *  normalized (prime 2956800, never 3187200), mins from snapshot
+     *  when sane else floors, modes kept/snapshot/0444. */
+    private static boolean recoverStockOriginals(State s, Snapshot sn) {
+        boolean changed = normalizePrimeOriginal(s) || !s.hasOriginals;
+        for (int i = 0; i < policyCount(); i++) {
+            long cap = stockCaps()[i];
+            long min = sn.vals[i][0];
+            if (min <= 0 || min > cap) {
+                long f = floor(i);
+                min = (f > 0 && f != Long.MAX_VALUE && f <= cap) ? f : cap;
+            }
+            if (s.originals[i * 2] != min || s.originals[i * 2 + 1] != cap) changed = true;
+            s.originals[i * 2] = min;
+            s.originals[i * 2 + 1] = cap;
+        }
+        if (s.originals[6] != stockGpu()) changed = true;
+        s.originals[6] = stockGpu();
+        s.hasOriginals = true;
+        if (!s.hasOriginalModes) {
+            for (int i = 0; i < policyCount() * 2; i++)
+                s.originalModes[i] = sn.modes[i] >= 0 ? sn.modes[i] : 0444;
+            s.hasOriginalModes = true;
+            changed = true;
+        }
+        return changed;
     }
 
     /**
@@ -867,20 +1012,26 @@ public final class TuneEngine {
      * Only called with stock-like caps, never from a capped mode.
      */
     private static boolean refreshOriginalsFromStock(State s, Snapshot sn) {
+        if (snapshotModeLike(sn)) return false;
+        if (!isOp3() && sn.vals[3][1] != STOCK_GPU) return false;
         for (int i = 0; i < policyCount(); i++) {
-            if (sn.vals[i][0] <= 0 || sn.vals[i][1] <= 0
-                    || sn.vals[i][0] > sn.vals[i][1]) return false;
+            if (sn.vals[i][1] <= 0
+                    || (sn.vals[i][0] > 0 && sn.vals[i][0] > sn.vals[i][1])) return false;
         }
         if (sn.vals[3][1] <= 0) return false;
         boolean changed = !s.hasOriginals;
         long[] fresh = {1, 1, 1, 1, 1, 1, sn.vals[3][1]};
         for (int i = 0; i < policyCount(); i++) {
-            fresh[i * 2] = sn.vals[i][0];
+            long f = floor(i);
+            fresh[i * 2] = sn.vals[i][0] > 0 ? sn.vals[i][0]
+                    : (f > 0 && f != Long.MAX_VALUE ? f : Math.min(384000L, sn.vals[i][1]));
             fresh[i * 2 + 1] = sn.vals[i][1];
         }
         // Boot prime may read cpuinfo_max 3187200 before AYN applies its
         // 2956800 cap; never record the higher value as Stock to restore.
         if (!isOp3() && fresh[5] == STOCK_PRIME_ALT) fresh[5] = STOCK_CAPS[2];
+        for (int i = 0; i < policyCount(); i++)
+            if (fresh[i * 2] > fresh[i * 2 + 1]) fresh[i * 2] = fresh[i * 2 + 1];
         for (int i = 0; i < 7; i++) if (s.originals[i] != fresh[i]) changed = true;
         System.arraycopy(fresh, 0, s.originals, 0, 7);
         s.hasOriginals = true;
@@ -905,37 +1056,77 @@ public final class TuneEngine {
         Detection d = new Detection();
         Snapshot sn = readSnapshot(ctx);
         long[][] vals = sn.vals;
-        if (!s.hasOriginals && coherentBaselineLike(sn)) {
+        // Exact Stock caps first (Portal 2: 2.016/2.803/2.956-or-3.187
+        // GHz + GPU 680): Stock regardless of mins, tables, or lost
+        // originals. Prime 3187200 normalizes to 2956800 in originals.
+        if (tuningSupported() && stockCaps(vals)) {
             d.kind = Detected.STOCK;
             d.mode = MODE_STOCK;
-            d.detail = "Baseline captured from current limits (AYN may cap "
-                    + "below hardware stock); Stock restores exactly these values.";
-            if (!APPLY_IN_PROGRESS.get()) {
-                s.activeModeId = "";
-                refreshOriginalsFromStock(s, sn);
-                persistState(ctx, s);
+            if (true) { // known-Stock recovery is safe during apply/restore
+                boolean changed = recoverStockOriginals(s, sn);
+                if (!s.activeModeId.isEmpty()) {
+                    d.rebootCleared = true;
+                    d.detail = "La consola se reinició o AYN restableció los límites: estás en Stock.";
+                    s.activeModeId = "";
+                    changed = true;
+                }
+                if (changed) persistState(ctx, s);
             }
             return d;
         }
         int m = matchMode(vals, s);
         if (m >= 0) {
-            if (!s.hasOriginals) {
-                d.kind = Detected.UNREGISTERED;
-                d.mode = m;
-                d.detail = "Parece que ya hay un perfil activo (" + MODE_NAMES[m]
-                        + ") sin registro en esta instalación. " + capsLine(vals)
-                        + " Reinicia la consola para volver a Stock y abre ColdTune de nuevo.";
-                return d;
+            // Exact mode caps are coherent by definition: never
+            // UNKNOWN/Unregistered, even if originals were lost or
+            // corrupted (mode-like tuple / GPU below Stock). Recover
+            // known Portal Stock originals; OP3 classifies the mode
+            // and logs caps without inventing a baseline. Recovery
+            // only rewrites the recorded originals to known Stock;
+            // it never writes caps, so it is safe during apply/restore.
+            boolean recovered = recoverOriginalsForMode(s, sn);
+            if (!s.hasOriginals && !recovered) {
+                d.detail = "Mode caps found without recorded originals; "
+                        + "classified by readback. " + capsLine(vals);
+            } else if (recovered) {
+                d.detail = "Recovered Stock originals after lost/corrupt state. "
+                        + capsLine(vals);
             }
             d.kind = Detected.MODE;
             d.mode = m;
-            if (!APPLY_IN_PROGRESS.get() && !MODE_IDS[m].equals(s.activeModeId)) {
+            if (recovered || !MODE_IDS[m].equals(s.activeModeId)) {
                 s.activeModeId = MODE_IDS[m];
                 persistState(ctx, s);
             }
             return d;
         }
-        if (AUTO_ID.equals(s.activeModeId) && s.hasOriginals && autoCapsSane(vals)) {
+        if (!isOp3() && exactAutoStep(vals) >= 0) {
+            boolean recovered = recoverOriginalsForMode(s, sn);
+            d.kind = Detected.MODE;
+            d.mode = MODE_AUTO;
+            if (recovered) d.detail = "Recovered Stock originals after lost/corrupt state. "
+                    + capsLine(vals);
+            if (recovered || !AUTO_ID.equals(s.activeModeId)) {
+                s.activeModeId = AUTO_ID;
+                persistState(ctx, s);
+            }
+            return d;
+        }
+        if (!s.hasOriginals && coherentBaselineLike(sn)) {
+            d.kind = Detected.STOCK;
+            d.mode = MODE_STOCK;
+            d.detail = "Baseline captured from current limits (AYN may cap "
+                    + "below hardware stock); Stock restores exactly these values. "
+                    + capsLine(vals);
+            if (!APPLY_IN_PROGRESS.get()) {
+                s.activeModeId = "";
+                if (!refreshOriginalsFromStock(s, sn) && !isOp3())
+                    recoverOriginalsForMode(s, sn);
+                persistState(ctx, s);
+            }
+            return d;
+        }
+        if (AUTO_ID.equals(s.activeModeId) && autoCapsSane(vals)) {
+            if (recoverOriginalsForMode(s, sn)) persistState(ctx, s);
             d.kind = Detected.MODE;
             d.mode = MODE_AUTO;
             return d;
@@ -952,6 +1143,7 @@ public final class TuneEngine {
                     changed = true;
                 }
                 if (refreshOriginalsFromStock(s, sn)) changed = true;
+                else if (!isOp3() && recoverOriginalsForMode(s, sn)) changed = true;
                 if (changed) persistState(ctx, s);
             }
             return d;
@@ -1043,6 +1235,18 @@ public final class TuneEngine {
      *  Recorded original modes are kept when present (see refresh). */
     public static String captureOriginalsInto(Context ctx, State s, StringBuilder log) {
         Snapshot sn = readSnapshot(ctx);
+        // Never capture a ColdTune mode/Auto profile as Stock
+        // originals, whatever the caller believed the state was.
+        if (snapshotModeLike(sn) || matchMode(sn.vals) >= 0
+                || (!isOp3() && sn.vals[3][1] != STOCK_GPU)) {
+            if (!isOp3() && recoverOriginalsForMode(s, sn)) {
+                if (log != null) log.append(
+                        "originales recuperados de Stock conocido; no se capturó el modo activo\n");
+                return null;
+            }
+            return "Los límites actuales parecen un modo de ColdTune, no Stock; "
+                    + "no los capturo como originales.";
+        }
         long[] orig = {1, 1, 1, 1, 1, 1, 1};
         int[] omodes = {0444, 0444, 0444, 0444, 0444, 0444};
         for (int i = 0; i < policyCount(); i++) {
@@ -1068,6 +1272,8 @@ public final class TuneEngine {
         }
         orig[6] = gpuMax;
         if (!isOp3() && orig[5] == STOCK_PRIME_ALT) orig[5] = STOCK_CAPS[2];
+        for (int i = 0; i < policyCount(); i++)
+            if (orig[i * 2] > orig[i * 2 + 1]) orig[i * 2] = orig[i * 2 + 1];
         System.arraycopy(orig, 0, s.originals, 0, 7);
         System.arraycopy(omodes, 0, s.originalModes, 0, 6);
         s.hasOriginals = true;
@@ -1147,6 +1353,7 @@ public final class TuneEngine {
 
     public static String buildRestoreScript(String dirPath, String cpuBase, String gpuNode,
                                             State s) {
+        normalizePrimeOriginal(s); // restore writes 2956800, never 3187200
         StringBuilder sb = new StringBuilder(scriptHeader(dirPath));
         sb.append("log \"RESTORE stock start id=$(id)\"\n");
         // Restore order: max first, then min, GPU last; exact original modes.
@@ -1245,6 +1452,7 @@ public final class TuneEngine {
 
     /** "" = Stock restored exactly (values + original modes). */
     public static String restoreMismatch(State s, long[][] vals, int[] modes) {
+        normalizePrimeOriginal(s);
         if (!s.hasOriginals) return "sin originales capturados";
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < policyCount(); i++) {
@@ -1252,7 +1460,10 @@ public final class TuneEngine {
                 sb.append(policies()[i]).append(" min=").append(vals[i][0])
                         .append(" (original ").append(s.originals[i * 2]).append(") ");
             }
-            if (vals[i][1] != s.originals[i * 2 + 1]) {
+            boolean primeAlt = !isOp3() && i == 2
+                    && s.originals[i * 2 + 1] == STOCK_CAPS[2]
+                    && vals[i][1] == STOCK_PRIME_ALT;
+            if (vals[i][1] != s.originals[i * 2 + 1] && !primeAlt) {
                 sb.append(policies()[i]).append(" max=").append(vals[i][1])
                         .append(" (original ").append(s.originals[i * 2 + 1]).append(") ");
             }
@@ -1440,8 +1651,29 @@ public final class TuneEngine {
             return new Result(false, d.detail);
         }
         if (d.kind == Detected.UNKNOWN) {
-            sink.log("Aplicar rechazado: estado desconocido. " + d.detail);
-            return new Result(false, d.detail);
+            // Desired mode wins (Kenjiro, 2026-12-28 20:10): caps
+            // changed while ColdTune was dead (AYN reset/intermediate
+            // caps) must not lock the user out of the mode they set.
+            // Applying known table caps is safe when originals are
+            // valid, or recoverable known Portal Stock; preflight
+            // still validates every cap against live tables. Only
+            // OP3 with no valid baseline still refuses, because its
+            // Stock baseline must never be invented.
+            Snapshot sn = readSnapshot(ctx);
+            boolean recovered = recoverOriginalsForMode(s, sn);
+            if (recovered) persistState(ctx, s);
+            if (!s.hasOriginals || !originalsValid(s) || !s.hasOriginalModes) {
+                sink.log("Aplicar rechazado: estado desconocido sin originales válidos. " + d.detail);
+                return new Result(false, d.detail);
+            }
+            sink.log("Desired mode wins: unknown caps (" + d.detail
+                    + ") do not block applying " + MODE_NAMES[mode]
+                    + "; originals kept"
+                    + (recovered ? " (recovered known Stock originals)" : "")
+                    + ".");
+            // Fall through as a mode switch: originals kept below.
+            d.kind = Detected.MODE;
+            d.mode = mode;
         }
         StringBuilder log = new StringBuilder();
         String refusal = preflight(ctx, mode, log);
@@ -1702,9 +1934,9 @@ public final class TuneEngine {
         if (!s.hasOriginals || !s.hasOriginalModes) {
             Detection d = detect(ctx, s);
             s = loadState(ctx);
-            if (d.kind == Detected.STOCK && s.hasOriginals && s.hasOriginalModes) {
-                sink.log("Stock baseline captured from current limits; "
-                        + "restore is a verified no-op to that baseline.");
+            if (s.hasOriginals && s.hasOriginalModes) {
+                sink.log("Originals recovered/captured during detection ("
+                        + d.kind + "); restoring Stock from them.");
             } else {
             String msg = "No hay originales registrados para restaurar. Reinicia la consola "
                     + "para volver a Stock y abre ColdTune de nuevo.";

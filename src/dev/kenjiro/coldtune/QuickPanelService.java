@@ -209,7 +209,7 @@ public class QuickPanelService extends AccessibilityService {
             if (!panelOpen) return;
             tickCount++;
             updateStats();
-            if (tickCount % 5 == 0 && !busy) refreshActiveMode();
+            if (!busy && (activeMode < 0 || tickCount % 5 == 0)) refreshActiveMode();
             handler.postDelayed(this, 1000);
         }
     };
@@ -246,6 +246,9 @@ public class QuickPanelService extends AccessibilityService {
             try { ColdTuneService.refresh(this); }
             catch (Exception ignored) { }
         }
+        // Accessibility rebind is also an FPS HUD revival path: if
+        // it was left on, restart it now (panel is closed here).
+        FpsHudService.ensureRunning(this);
     }
 
     /** Revive the survival foreground service (Quick Panel and/or
@@ -452,6 +455,11 @@ public class QuickPanelService extends AccessibilityService {
                         .setStartDelay(60L * i).setInterpolator(EASE).start();
             }
         }
+        if (activeMode < 0) {
+            int desired = ModeController.desiredMode(this);
+            if (desired >= 0) activeMode = desired;
+        }
+        ModeController.ensureDesiredMode(this, "panel open");
         updateStats();
         refreshFan();
         refreshLed();
@@ -546,10 +554,14 @@ public class QuickPanelService extends AccessibilityService {
                     try { wm.removeView(dyingRoot); } catch (Exception ignored) { }
                     panelOpen = false;
                     closing = false;
+                    // Panel fully gone: a HUD left on (toggled in the
+                    // panel, or dead after a kill) appears now.
+                    FpsHudService.ensureRunning(QuickPanelService.this);
                 }));
         } else {
             panelOpen = false;
             closing = false;
+            FpsHudService.ensureRunning(this);
         }
         ring = null;
         hudButton = null;
@@ -1318,9 +1330,12 @@ public class QuickPanelService extends AccessibilityService {
         }
         boolean auto = activeMode == TuneEngine.MODE_AUTO;
         String modeLine = auto ? "Auto"
+                : ModeController.restoringDesiredMode >= 0
+                ? "Restoring " + ModeController.modeName(
+                        ModeController.restoringDesiredMode) + "…"
                 : activeMode >= 0
                 ? ModeController.modeName(activeMode)
-                : "Unregistered";
+                : "Stock";
         if (!modeLine.equals(lastModeLine)) {
             boolean first = lastModeLine.isEmpty();
             lastModeLine = modeLine;
@@ -2278,14 +2293,37 @@ public class QuickPanelService extends AccessibilityService {
         }, "coldtune-quick-apply").start();
     }
 
+    private long detectStartedMs;
     private void refreshActiveMode() {
-        if (detecting) return;
+        // Detection timeout: a wedged privileged read must never
+        // leave the panel on Checking forever.
+        if (detecting && System.currentTimeMillis() - detectStartedMs < 8_000) return;
         detecting = true;
+        detectStartedMs = System.currentTimeMillis();
+        final long started = detectStartedMs;
         new Thread(() -> {
             int real = ModeController.currentRealMode(this);
             handler.post(() -> {
+                if (started != detectStartedMs) return; // stale result
                 detecting = false;
                 if (!panelOpen) return;
+                int desired = ModeController.desiredMode(this);
+                if (desired >= 0 && real != desired
+                        && !busy) {
+                    // Desired mode wins: show it as restoring and
+                    // reapply, never Checking/unknown.
+                    activeMode = desired;
+                    setStatus(ModeController.lastRestoreError.isEmpty()
+                            ? "Restoring " + ModeController.modeName(desired)
+                                    + "… verifying."
+                            : ModeController.lastRestoreError,
+                            ModeController.lastRestoreError.isEmpty()
+                                    ? Theme.muted() : Theme.danger());
+                    ModeController.ensureDesiredMode(this, "panel detection");
+                    refreshAllRows();
+                    updateStats();
+                    return;
+                }
                 activeMode = real;
                 if (real == TuneEngine.MODE_AUTO && AutoFps.isEnabled(this)
                         && !AutoFps.running) {

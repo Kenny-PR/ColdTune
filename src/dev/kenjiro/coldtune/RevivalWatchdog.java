@@ -44,8 +44,10 @@ import java.util.List;
  * It also exits if the enabled file carries a newer script version
  * (so an updated script replaces it on the next ensure) and refuses
  * to revive a package the user force-stopped. Single instance via
- * flock when available plus an atomic mkdir lock with a pid check;
- * a stale lock from a killed watchdog is reclaimed.
+ * atomic mkdir lock with owner pid + owner heartbeat; a dead or
+ * wedged (own heartbeat >20 s) owner is killed and taken over.
+ * No flock: its fd was inherited by hung children and blocked
+ * every relaunch after the watchdog shell died (2026-12-28).
  *
  * The alarm in RestartReceiver stays as fallback for devices where
  * PServer is unavailable or the script cannot launch.
@@ -60,7 +62,7 @@ final class RevivalWatchdog {
     static final String LOG_NAME = "revival-watchdog.log";
     /** Bump when the script text changes; the running script exits
      *  when the enabled file carries a different version. */
-    private static final String VERSION = "watchdog-v2";
+    private static final String VERSION = "watchdog-v3";
 
     /** Launch transacts are throttled: the script dedupes itself,
      *  but there is no reason to spawn shells constantly. Forced
@@ -239,6 +241,12 @@ final class RevivalWatchdog {
                 ? (System.currentTimeMillis() - heartbeat.lastModified()) / 1000
                 : -1;
         sb.append("heartbeat file age=").append(ageS).append(" s\n");
+        File wbeat = new File(dir, "revival-watchdog.beat");
+        long wageS = wbeat.exists()
+                ? (System.currentTimeMillis() - wbeat.lastModified()) / 1000
+                : -1;
+        sb.append("watchdog own heartbeat age=").append(wageS)
+                .append(" s (stale >20 s = wedged, next launch takes over)\n");
         if (Build.VERSION.SDK_INT >= 31) {
             AlarmManager am = (AlarmManager)
                     ctx.getSystemService(Context.ALARM_SERVICE);
@@ -289,17 +297,25 @@ final class RevivalWatchdog {
             PKG='dev.kenjiro.coldtune'
             SVC='dev.kenjiro.coldtune/.ColdTuneService'
             ACTION='dev.kenjiro.coldtune.GUARD'
-            VERSION='watchdog-v2'
+            VERSION='watchdog-v3'
             HEARTBEAT="$DIR/revival-heartbeat"
             ENABLED="$DIR/revival-watchdog.enabled"
             STOPFILE="$DIR/revival-watchdog.stop"
             PIDFILE="$DIR/revival-watchdog.pid"
             LOG="$DIR/revival-watchdog.log"
             LOCKDIR="$DIR/revival-watchdog.lockdir"
-            LOCKFILE="$DIR/revival-watchdog.lock"
+            WBEAT="$DIR/revival-watchdog.beat"
             umask 022
             log() {
               echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG" 2>/dev/null
+            }
+            run_t() {
+              secs=$1; shift
+              if command -v timeout >/dev/null 2>&1; then
+                timeout "$secs" "$@"
+              else
+                "$@"
+              fi
             }
             cap_log() {
               size=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
@@ -309,37 +325,48 @@ final class RevivalWatchdog {
                 chmod 644 "$LOG" 2>/dev/null
               fi
             }
-            # Single instance, part 1: flock when the device has it.
-            if command -v flock >/dev/null 2>&1; then
-              exec 9>>"$LOCKFILE"
-              if ! flock -n 9; then
-                log "another watchdog is running (flock); exiting"
-                exit 0
-              fi
-            fi
-            # Single instance, part 2: atomic mkdir lock + pid check.
-            # A lock whose owner is dead (or is not this script) is stale
-            # and reclaimed, so a killed watchdog never blocks revival.
-            if ! mkdir "$LOCKDIR" 2>/dev/null; then
+            # Single instance: atomic mkdir lock + owner pid + owner
+            # heartbeat. NO flock: flock fd was inherited by child
+            # processes (sleep/am/dumpsys); when the watchdog shell
+            # died, a hung child kept the flock forever, pid file was
+            # cleaned up, and every relaunch exited (Kenjiro report
+            # 2026-12-28 20:00, heartbeat 59 s, no revival). A lock
+            # whose owner is dead, is not this script, or has not
+            # beaten its own heartbeat in 20 s (wedged in am/dumpsys)
+            # is stale: kill the wedged owner if it is this script,
+            # then take over.
+            owner_alive() {
               old=$(cat "$LOCKDIR/pid" 2>/dev/null)
-              alive=0
-              case "$old" in
-                ''|*[!0-9]*) ;;
-                *)
-                  if [ -d "/proc/$old" ]; then
-                    cmd=$(tr '\\000' ' ' < "/proc/$old/cmdline" 2>/dev/null)
-                    case "$cmd" in *revival-watchdog*) alive=1 ;; esac
-                  fi
-                  ;;
-              esac
-              if [ "$alive" -eq 1 ]; then
-                log "another watchdog is running (pid $old); exiting"
+              case "$old" in ''|*[!0-9]*) return 1 ;; esac
+              [ -d "/proc/$old" ] || return 1
+              cmd=$(tr '\000' ' ' < "/proc/$old/cmdline" 2>/dev/null)
+              case "$cmd" in *revival-watchdog*) ;; *) return 1 ;; esac
+              wmtime=$(stat -c %Y "$WBEAT" 2>/dev/null || echo 0)
+              case "$wmtime" in ''|*[!0-9]*) wmtime=0 ;; esac
+              wnow=$(date +%s)
+              if [ "$wmtime" -gt 0 ] && [ $((wnow - wmtime)) -le 20 ]; then
+                return 0
+              fi
+              # Wedged owner: heartbeat stale. Kill it (only ever a
+              # process whose cmdline is this watchdog script).
+              log "watchdog owner pid $old wedged (own heartbeat $((wnow - wmtime))s old); killing for takeover"
+              kill -9 "$old" 2>/dev/null
+              return 1
+            }
+            tries=0
+            while ! mkdir "$LOCKDIR" 2>/dev/null; do
+              if owner_alive; then
+                log "another watchdog is running (pid $old, heartbeat fresh); exiting"
                 exit 0
               fi
               log "reclaiming stale watchdog lock (old pid ${old:-none})"
               rm -rf "$LOCKDIR"
-              mkdir "$LOCKDIR" 2>/dev/null || exit 0
-            fi
+              tries=$((tries + 1))
+              if [ "$tries" -gt 3 ]; then
+                log "could not take watchdog lock after $tries tries; exiting"
+                exit 0
+              fi
+            done
             echo $$ > "$LOCKDIR/pid" 2>/dev/null
             echo $$ > "$PIDFILE" 2>/dev/null
             chmod 644 "$PIDFILE" "$LOG" 2>/dev/null
@@ -348,9 +375,12 @@ final class RevivalWatchdog {
                 rm -f "$PIDFILE"
               fi
               rm -rf "$LOCKDIR"
+              rm -f "$WBEAT"
             }
             trap cleanup 0
             trap 'cleanup; exit 0' INT TERM
+            echo "$(date +%s)" > "$WBEAT" 2>/dev/null
+            chmod 644 "$WBEAT" 2>/dev/null
             log "watchdog started pid=$$ version=$VERSION"
             last_revive=0
             attempts=0
@@ -390,7 +420,7 @@ final class RevivalWatchdog {
               if command -v pidof >/dev/null 2>&1; then
                 pidof "$PKG" >/dev/null 2>&1 && proc=1
               else
-                ps -A 2>/dev/null | grep -q " $PKG\\$" && proc=1
+                run_t 5 ps -A 2>/dev/null | grep -q " $PKG\\$" && proc=1
               fi
               dead=0
               why=''
@@ -405,16 +435,18 @@ final class RevivalWatchdog {
               if [ "$dead" -eq 1 ] && [ $((now - last_revive)) -ge 15 ]; then
                 # Respect the user: never revive a force-stopped app.
                 # Fail open if dumpsys output looks different.
-                if dumpsys package "$PKG" 2>/dev/null | grep -Eq 'User 0:.*stopped=true'; then
+                if run_t 5 dumpsys package "$PKG" 2>/dev/null | grep -Eq 'User 0:.*stopped=true'; then
                   log "package force-stopped by user; watchdog exiting (open ColdTune to re-arm)"
                   break
                 fi
                 last_revive=$now
                 attempts=$((attempts + 1))
                 log "revive attempt $attempts: $why; am start-foreground-service $SVC"
-                am start-foreground-service -a "$ACTION" -n "$SVC" >> "$LOG" 2>&1
-                log "am exit=$?"
+                run_t 10 am start-foreground-service -a "$ACTION" -n "$SVC" >> "$LOG" 2>&1
+                log "am exit=$? (124=timeout)"
               fi
+              echo "$(date +%s)" > "$WBEAT" 2>/dev/null
+              log "check proc=$proc age=${age}s dead=$dead attempts=$attempts"
               cap_log
               sleep 5
             done

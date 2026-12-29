@@ -234,6 +234,103 @@ public final class ModeController {
                 .apply();
     }
 
+    /** Mode the user set, surviving kills: Auto if left on, else
+     *  persisted manual mode, else last verified mode. -1 = Stock. */
+    public static int desiredMode(Context ctx) {
+        TuneEngine.State st = TuneEngine.loadState(ctx);
+        if (AutoFps.isEnabled(ctx) || TuneEngine.AUTO_ID.equals(st.activeModeId)) {
+            return TuneEngine.MODE_AUTO;
+        }
+        int idx = TuneEngine.modeIndex(st.activeModeId);
+        if (idx >= 0 && idx < 3) return idx;
+        return lastMode(ctx);
+    }
+
+    /** Desired mode currently being restored, or -1. UI shows this
+     *  instead of Checking/unknown while the reapply runs. */
+    public static volatile int restoringDesiredMode = -1;
+    /** Last desired-restore failure, shown instead of Checking. */
+    public static volatile String lastRestoreError = "";
+    private static final AtomicBoolean ENSURING = new AtomicBoolean(false);
+    private static volatile long lastEnsureFailedMs;
+
+    /**
+     * Desired mode wins (Kenjiro, 2026-12-28 20:10): on revival or
+     * app/panel open, if the user left a mode active and readback
+     * caps are Stock, unknown, or a different mode, reapply the
+     * desired mode verified instead of sitting on Checking/unknown.
+     * Deduped, 20 s retry cooldown after a failure, never fights a
+     * user Stock selection (desiredMode re-read inside the lock).
+     * Call from any thread; work runs on its own thread.
+     */
+    public static void ensureDesiredMode(Context ctx, String reason) {
+        final Context app = ctx.getApplicationContext();
+        int desired = desiredMode(app);
+        if (desired < 0 || desired == TuneEngine.MODE_STOCK) return;
+        if (System.currentTimeMillis() - lastEnsureFailedMs < 20_000) return;
+        if (!ENSURING.compareAndSet(false, true)) return;
+        restoringDesiredMode = desired;
+        new Thread(() -> {
+            TuneEngine.LogSink sink = line -> {
+                String all = TuneEngine.loadActionLog(app);
+                TuneEngine.saveActionLog(app, (all == null ? "" : all)
+                        + line + "\n");
+            };
+            try {
+                int want = desiredMode(app);
+                if (want < 0 || want == TuneEngine.MODE_STOCK) return;
+                if (want == TuneEngine.MODE_AUTO) {
+                    if (!AutoFps.running) {
+                        sink.log("Desired mode wins (" + reason
+                                + "): restarting Auto controller.");
+                        ColdTuneService.startAuto(app);
+                    }
+                    return;
+                }
+                int real = currentRealMode(app);
+                if (real == want) return;
+                long deadline = System.currentTimeMillis() + 10_000;
+                while (APPLYING.get()
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(250);
+                }
+                if (desiredMode(app) != want) return; // user changed it
+                if (!APPLYING.compareAndSet(false, true)) return;
+                try {
+                    sink.log("Desired mode wins (" + reason + "): caps read "
+                            + (real == TuneEngine.MODE_STOCK ? "Stock"
+                                    : real >= 0 ? modeName(real) : "unknown")
+                            + " but " + modeName(want)
+                            + " was set; reapplying it verified.");
+                    TuneEngine.Result r = applyVerified(app, want, sink);
+                    sink.log("Desired mode restore "
+                            + (r.success ? "verified: " + modeName(want)
+                                    + " is active again."
+                                    : "FAILED: " + english(r.message)));
+                    if (!r.success) {
+                        lastEnsureFailedMs = System.currentTimeMillis();
+                        lastRestoreError = english(r.message);
+                    } else {
+                        lastRestoreError = "";
+                    }
+                    if (r.success) {
+                        try { ColdTuneService.start(app, want); }
+                        catch (Exception ignored) { }
+                    }
+                } finally {
+                    APPLYING.set(false);
+                }
+            } catch (Exception e) {
+                sink.log("Desired mode restore ERROR: "
+                        + e.getClass().getSimpleName() + ": "
+                        + e.getMessage());
+            } finally {
+                restoringDesiredMode = -1;
+                ENSURING.set(false);
+            }
+        }, "coldtune-desired-mode").start();
+    }
+
     /** Real current mode by readback: 0..3, or -1 unknown/unregistered. */
     public static int currentRealMode(Context ctx) {
         TuneEngine.State s = TuneEngine.loadState(ctx);

@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 SDK="${ANDROID_HOME:-$HOME/workspace/android-sdk}"
 BT="$SDK/build-tools/34.0.0"
 ANDROID_JAR="$SDK/platforms/android-34/android.jar"
-OUT="${OUT:-$HOME/workspace/your_files/coldtune/coldtune-revival-5s-test.apk}"
+OUT="${OUT:-$HOME/workspace/your_files/coldtune/coldtune-desired-mode-fix-test.apk}"
 if ! command -v javac >/dev/null 2>&1 && [ -x "$HOME/workspace/jdk17/bin/javac" ]; then
   export PATH="$HOME/workspace/jdk17/bin:$PATH"
 fi
@@ -18,7 +18,7 @@ mkdir -p build/res
   build/res/res.zip \
   --manifest AndroidManifest.xml \
   --min-sdk-version 31 --target-sdk-version 34 \
-  --version-code 58 --version-name 1.0.2-revival-5s-test
+  --version-code 65 --version-name 1.0.2-desired-mode-fix-test
 
 javac -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d build/classes \
   src/dev/kenjiro/coldtune/TuneEngine.java \

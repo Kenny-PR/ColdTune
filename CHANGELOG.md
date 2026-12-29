@@ -4,6 +4,117 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.2-desired-mode-fix-test (tester build, not published)
+
+versionCode: 65
+
+- Desired mode wins (Kenjiro, 2026-12-28 20:10: stuck on
+  Checking… with "current limits do not match any mode or Stock"
+  after a kill; "I want to stay at the mode I set"). Root cause:
+  apply refused unknown caps, so revival restore could never win
+  when AYN changed caps while ColdTune was dead, and UI detection
+  looped on unknown. Now a central desired-mode reconciler runs
+  on revival, app open, panel open/detection and service
+  heartbeat: if the mode the user set differs from readback
+  (Stock, unknown, or another mode) it reapplies that mode
+  verified, deduped with a 20 s failure-retry cooldown. Engine
+  apply no longer rejects unknown caps when originals are valid
+  or known Portal Stock originals are recoverable (OP3 still
+  refuses without a valid baseline). Panel/main show
+  "Restoring <mode>…" (or the real failure) instead of Checking,
+  panel detection has an 8 s stale-result timeout, and a user
+  Stock selection is never fought.
+
+## Changelog — v1.0.2-mode-restore-fix-test (tester build, not published)
+
+versionCode: 64
+
+- Mode restore after revival (Kenjiro test, 2026-12-28: process
+  came back after an Android kill but stayed on Stock and never
+  returned to the previous mode). AYN/Android can reset caps to
+  Stock while ColdTune is dead, and detection then cleared the
+  persisted mode, so nothing reapplied it. On service start in
+  the same boot, ColdTune now checks the mode left active
+  (manual via persisted/last verified mode, Auto via its toggle)
+  against readback caps and reapplies it once through the
+  verified path if they differ, logging the restore. A heartbeat
+  from before this boot means reboot: it stays on Stock unless
+  boot reapply is on. A verified user Stock selection clears the
+  desired mode, and a Stock tap during revival wins, so the
+  restore never fights the user.
+
+## Changelog — v1.0.2-watchdog-revival-fix-test (tester build, not published)
+
+versionCode: 63
+
+- Watchdog revival fix: Kenjiro's 20:00 report showed heartbeat 59 s,
+  LOW MEMORY exit 49 s earlier, pid file none, and every relaunch
+  exiting on flock. Cause: the flock fd was inherited by child
+  processes; when the watchdog shell died, a hung am/dumpsys child
+  kept the lock forever. Watchdog v3 drops flock, uses mkdir lock +
+  owner pid + owner heartbeat, kills/takes over a wedged owner
+  (own heartbeat >20 s), timeouts am/dumpsys/ps, logs every check
+  and revive result. Version bump kills the old watchdog.
+
+## Changelog — v1.0.2-performance-detection-fix-test (tester build, not published)
+
+versionCode: 62
+
+- Exact Performance caps no longer read UNKNOWN (Kenjiro report
+  2026-12-28 19:57: caps 1785600/2323200/2476800, GPU 615,
+  persisted rendimiento, but recorded originals were corrupted to
+  672/1785, 1536/2323, 595/2227, GPU 615). Exact manual/Auto caps
+  now classify by readback regardless of mins or recorded
+  originals. Originals validation rejects mode-like tuples and
+  Portal GPU below 680 MHz; invalid originals recover known Portal
+  Stock originals (prime normalized 2956800). Capture/refresh
+  refuse to record a mode/Auto profile as Stock originals, while a
+  single AYN intermediate cap with GPU 680 remains a valid baseline.
+  Restore proceeds after recovery instead of lockout.
+
+## Changelog — v1.0.2-hud-revival-fix-test (tester build, not published)
+
+versionCode: 61
+
+- FPS HUD returns after a kill (Kenjiro, 2026-12-28: watchdog
+  revival worked, panel answered, but the HUD stayed gone until
+  toggled off/on in the panel). The fpsHud preference survived
+  the LMK kill while FpsHudService and its window did not, and
+  nothing restarted them. FpsHudService.ensureRunning() now runs
+  on ColdTuneService start/revival (posted until the service is
+  foreground), accessibility rebind, quick panel close, app
+  resume, and the 60 s heartbeat self-heal. It only acts when
+  the HUD was left on and overlay permission is granted, defers
+  its window while the panel is open, never adds a duplicate,
+  and a start racing a toggle-off cannot resurrect it.
+
+## Changelog — v1.0.2-stock-prime-fix-test (tester build, not published)
+
+versionCode: 60
+
+- Stock detection with prime at cpuinfo_max (Kenjiro photo
+  2026-12-28: caps 2.02/2.80/3.19 GHz, GPU 680, shown
+  Unregistered). Exact Stock caps now classify Stock first,
+  prime 3187200 or 2956800, regardless of mins/tables/lost
+  originals. Originals recover normalized: prime recorded
+  2956800, never 3187200 (load/persist/capture/restore all
+  normalize; restore readback accepts the 3.19 boot variant).
+
+## Changelog — v1.0.2-unregistered-fix-test (tester build, not published)
+
+versionCode: 59
+
+- Quick panel no longer shows Unregistered for coherent caps
+  (Kenjiro photo 2026-12-28: 48C CPU live, 32 FPS, RAM 83%, no
+  mode selected). Exact mode caps classify as that mode even if
+  recorded originals were lost to a kill mid-persist/update/revival;
+  Portal 2 recovers known hardware Stock originals, OP3 logs caps
+  without inventing a baseline. Coherent baseline detection is
+  caps-primary: unreadable mins/tables/related no longer reject it.
+  State persists synchronously and atomically. Panel seeds from
+  persisted mode, shows Checking instead of Unregistered, and
+  retries detection every second until a mode resolves.
+
 ## Changelog — v1.0.2-revival-5s-test (tester build, not published)
 
 versionCode: 58

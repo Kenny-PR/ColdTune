@@ -54,11 +54,61 @@ public class FpsHudService extends Service {
     private int appliedAccent = 0;
     private boolean hudAdded;
     private final Runnable addHudWhenPanelClosed = this::addHudWindow;
+    /** Live instance in this process; null after an LMK kill. The
+     *  fpsHud preference survives the kill, this does not — that gap
+     *  is why the HUD never came back on watchdog revival until the
+     *  user toggled it off/on in the panel (Kenjiro, 2026-12-28). */
+    private static volatile FpsHudService instance;
+    private static volatile long lastEnsureStartMs;
 
     public static void start(Context c) {
         try { c.startForegroundService(new Intent(c, FpsHudService.class)); }
         catch (Exception ignored) { }
     }
+
+    /**
+     * Revival path: if the user left the FPS HUD on, bring the
+     * service/window back without a manual toggle. Called when
+     * ColdTuneService starts (watchdog revival after an LMK kill),
+     * on accessibility rebind, and when the quick panel closes.
+     * Idempotent: a live instance just re-adds its window if needed
+     * (addHudWindow itself defers while the panel is open and never
+     * adds twice); a dead one is started at most once per 3 s so
+     * repeated revival signals cannot churn startForegroundService.
+     * Returns true when the HUD is on and running or starting.
+     */
+    public static boolean ensureRunning(Context c) {
+        if (!FpsMeter.hudEnabled(c) || !QuickPanel.hasOverlay(c)) {
+            return false;
+        }
+        FpsHudService live = instance;
+        if (live != null) {
+            live.handler.post(live::addHudWindow);
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        synchronized (FpsHudService.class) {
+            if (instance != null) {
+                FpsHudService l = instance;
+                l.handler.post(l::addHudWindow);
+                return true;
+            }
+            if (now - lastEnsureStartMs < 3_000L) return true;
+            lastEnsureStartMs = now;
+        }
+        try {
+            c.startForegroundService(new Intent(c, FpsHudService.class));
+            return true;
+        } catch (Exception e) {
+            // Background FGS start refused: the next revival signal
+            // (heartbeat check, panel close, accessibility rebind)
+            // retries after the throttle window.
+            return false;
+        }
+    }
+
+    /** True while the HUD service instance is alive in this process. */
+    static boolean isRunning() { return instance != null; }
     public static void stop(Context c) {
         try { c.stopService(new Intent(c, FpsHudService.class)); }
         catch (Exception ignored) { }
@@ -67,7 +117,12 @@ public class FpsHudService extends Service {
     @Override public IBinder onBind(Intent i) { return null; }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
-        if (!QuickPanel.hasOverlay(this)) { stopSelf(); return START_NOT_STICKY; }
+        // A start racing a toggle-off must not resurrect the HUD:
+        // both toggles write the preference before starting/stopping.
+        if (!FpsMeter.hudEnabled(this) || !QuickPanel.hasOverlay(this)) {
+            stopSelf(); return START_NOT_STICKY;
+        }
+        instance = this;
         Theme.load(this);
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm != null) nm.createNotificationChannel(new NotificationChannel(
@@ -86,12 +141,17 @@ public class FpsHudService extends Service {
             wm = (WindowManager) getSystemService(WINDOW_SERVICE);
             hud = buildHud();
             meter = FpsMeter.acquire(this);
+        }
+        if (!running || thread == null || !thread.isAlive()) {
             running = true;
             thread = new Thread(this::loop, "fps-hud");
             thread.setDaemon(true);
             thread.start();
-            addHudWindow();
         }
+        // Every start re-adds the window if it is missing (revival,
+        // panel just closed); hudAdded + the panel-open deferral in
+        // addHudWindow keep this duplicate-free.
+        addHudWindow();
         return START_STICKY;
     }
 
@@ -364,6 +424,7 @@ public class FpsHudService extends Service {
     }
 
     @Override public void onDestroy() {
+        if (instance == this) instance = null;
         running = false;
         handler.removeCallbacks(addHudWhenPanelClosed);
         if (thread != null) thread.interrupt();

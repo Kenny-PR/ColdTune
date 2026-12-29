@@ -971,6 +971,7 @@ public class MainActivity extends Activity {
         maybeAutoCheckUpdates();
         refreshCacheGuardRow(); // drop stats after playing
         refreshFpsHudRow(); // HUD may have been toggled in panel
+        FpsHudService.ensureRunning(this); // left-on HUD returns too
         if (setupVisible) {
             setupOverlay.setAlpha(1f);
             setupSteps[setupStep - 1].setAlpha(1f);
@@ -1819,7 +1820,7 @@ public class MainActivity extends Activity {
                 }));
 
         content.addView(settingsRow("About ColdTune",
-                "Version 1.0.2-revival-5s-test · Created by Kenny-PR", chevronIcon(),
+                "Version 1.0.2-desired-mode-fix-test · Created by Kenny-PR", chevronIcon(),
                 () -> togglePanel(aboutSheet, gearBtn)));
 
         settingsCloseBtn = new Button(this);
@@ -2225,7 +2226,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2-revival-5s-test · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2-desired-mode-fix-test · Portal 2 / Odin 3 Portal beta", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -2393,8 +2394,15 @@ public class MainActivity extends Activity {
     private void refreshActiveLine() {
         if (activeLine == null) return;
         String label;
-        if (activeMode < 0) {
-            label = "ACTIVE MODE · Unregistered";
+        if (ModeController.restoringDesiredMode >= 0) {
+            label = "ACTIVE MODE · Restoring "
+                    + ModeController.modeName(
+                            ModeController.restoringDesiredMode) + "…";
+        } else if (activeMode < 0) {
+            int desired = ModeController.desiredMode(this);
+            label = desired >= 0
+                    ? "ACTIVE MODE · " + ModeController.modeName(desired)
+                    : "ACTIVE MODE · Stock";
         } else if (activeMode == TuneEngine.MODE_AUTO
                 && selectedMode == activeMode) {
             label = "ACTIVE · " + AutoFps.statusLine(this);
@@ -2470,6 +2478,15 @@ public class MainActivity extends Activity {
             case STOCK: newActive = TuneEngine.MODE_STOCK; break;
             default: newActive = -1; break;
         }
+        int desired = ModeController.desiredMode(this);
+        if (desired >= 0 && newActive != desired && !busy
+                && !TuneEngine.APPLY_IN_PROGRESS.get()) {
+            // Desired mode wins: caps Stock/unknown/different after
+            // a kill must reapply the mode the user set, never sit
+            // on Checking + "limits do not match".
+            ModeController.ensureDesiredMode(this, "app open/detection");
+            newActive = desired;
+        }
         boolean changed = newActive != activeMode;
         int prevActive = activeMode;
         activeMode = newActive;
@@ -2484,6 +2501,16 @@ public class MainActivity extends Activity {
             AutoFps.stop();
             setStatus(ModeController.english(d.detail), Theme.amber());
             ColdTuneService.refresh(this);
+        } else if ((d.kind == TuneEngine.Detected.UNREGISTERED
+                || d.kind == TuneEngine.Detected.UNKNOWN)
+                && desired >= 0) {
+            setStatus(ModeController.restoringDesiredMode >= 0
+                    || ModeController.lastRestoreError.isEmpty()
+                    ? "Restoring " + ModeController.modeName(desired)
+                            + "… verifying limits."
+                    : ModeController.lastRestoreError,
+                    ModeController.lastRestoreError.isEmpty()
+                            ? Theme.muted() : Theme.danger());
         } else if (d.kind == TuneEngine.Detected.UNREGISTERED
                 || d.kind == TuneEngine.Detected.UNKNOWN) {
             setStatus(ModeController.english(d.detail), Theme.amber());

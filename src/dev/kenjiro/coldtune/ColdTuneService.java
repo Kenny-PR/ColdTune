@@ -16,6 +16,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
+import android.os.SystemClock;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -68,6 +69,9 @@ public class ColdTuneService extends Service {
 
     private final StringBuilder actionLog = new StringBuilder();
     private boolean restoring;
+    private volatile boolean sameBootRevival;
+    private final java.util.concurrent.atomic.AtomicBoolean revivalRestoreStarted =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
     /** Mode the notification currently represents (3 = Stock/none). */
     private int foregroundMode = TuneEngine.MODE_STOCK;
     private volatile boolean watcherRunning;
@@ -86,6 +90,16 @@ public class ColdTuneService extends Service {
                     && RestartReceiver.needed(ColdTuneService.this)) {
                 RestartReceiver.arm(ColdTuneService.this);
                 RevivalWatchdog.ensure(ColdTuneService.this, false, logSink());
+                // FPS HUD self-heal: if it was left on but its service
+                // died separately, bring it back within a minute.
+                FpsHudService.ensureRunning(ColdTuneService.this);
+                // Desired mode wins: if caps drifted to Stock/unknown
+                // while we were dead or AYN changed them, reapply.
+                if (sameBootRevival
+                        || ModeController.isBootReapply(ColdTuneService.this)) {
+                    ModeController.ensureDesiredMode(
+                            ColdTuneService.this, "service heartbeat");
+                }
             }
             heartbeatHandler.postDelayed(this, 5_000);
         }
@@ -139,7 +153,12 @@ public class ColdTuneService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         running = true;
+        // Capture before the heartbeat runnable overwrites it: this
+        // timestamp is how revival (same boot, process was killed)
+        // is told apart from a reboot (heartbeat predates boot).
+        long previousHeartbeatMs = CacheGuard.heartbeatMs(this);
         heartbeatHandler.post(heartbeat);
+        restoreModeAfterRevival(previousHeartbeatMs);
         // Survival evidence: if the previous process died while Cache
         // Guard was on, the heartbeat gap + system exit reason land in
         // Copy report instead of silence (DroidDeck kill, 2026-12-28).
@@ -161,13 +180,86 @@ public class ColdTuneService extends Service {
             RestartReceiver.arm(this);
             // Primary revival: detached PServer watchdog script.
             RevivalWatchdog.ensure(this, true, logSink());
+            // FPS HUD revival (Kenjiro, 2026-12-28): the watchdog
+            // brings this service back after an LMK kill, but the
+            // HUD is a separate service whose preference survived
+            // while its window did not. Restart it here so it
+            // returns on its own; addHudWindow defers if the panel
+            // happens to be open and never adds a duplicate.
+            restoreHudAfterRevival(true);
         } else {
             // Service started for a mode/tile only, or panel/guard
             // was turned off while we were dead: no survival scope,
             // so no watchdog and no fallback alarm.
             RestartReceiver.disarm(this);
             RevivalWatchdog.stop(this);
+            restoreHudAfterRevival(false);
         }
+    }
+
+    /**
+     * Restart a left-on FPS HUD after revival. Posted briefly so
+     * onStartCommand has put this service in the foreground first:
+     * starting another foreground service from a still-background
+     * process can be refused, which is part of how the HUD stayed
+     * dead. ensureRunning is idempotent and defers its window
+     * while the quick panel is open.
+     */
+    private void restoreHudAfterRevival(boolean log) {
+        heartbeatHandler.postDelayed(() -> {
+            boolean wasRunning = FpsHudService.isRunning();
+            if (FpsHudService.ensureRunning(this) && log && !wasRunning) {
+                logSink().log("FPS HUD was left on; restarting it "
+                        + "with the revived service.");
+            }
+        }, 750);
+    }
+
+    /** Desired mode surviving a process kill: Auto if left on, else
+     *  the persisted manual mode. lastMode is the fallback because
+     *  detection clears activeModeId when it finds Stock caps (AYN
+     *  resets caps while ColdTune is dead); lastMode is only cleared
+     *  by a verified user Stock selection, so it never resurrects a
+     *  mode the user turned off. -1 = Stock/none. */
+    private int desiredModeForRevival() {
+        TuneEngine.State st = TuneEngine.loadState(this);
+        if (AutoFps.isEnabled(this) || TuneEngine.AUTO_ID.equals(st.activeModeId)) {
+            return TuneEngine.MODE_AUTO;
+        }
+        int idx = TuneEngine.modeIndex(st.activeModeId);
+        if (idx >= 0 && idx < 3) return idx;
+        return ModeController.lastMode(this);
+    }
+
+    /**
+     * Mode restore after an LMK kill (Kenjiro, 2026-12-28: process
+     * came back but stayed on Stock). AYN/Android can reset caps to
+     * Stock while ColdTune is dead, and detection then clears the
+     * persisted mode, so nothing reapplied it. On service start in
+     * the same boot, if a manual/Auto mode was left active and the
+     * readback caps differ, reapply it once through the verified
+     * path. A heartbeat from before this boot means reboot: stay
+     * Stock unless boot reapply is on (BootReceiver owns that).
+     */
+    private void restoreModeAfterRevival(long previousHeartbeatMs) {
+        if (!revivalRestoreStarted.compareAndSet(false, true)) return;
+        int desired = desiredModeForRevival();
+        if (desired < 0) return; // user left Stock: never fight it
+        long bootEpochMs = System.currentTimeMillis()
+                - SystemClock.elapsedRealtime();
+        if (previousHeartbeatMs <= 0
+                || previousHeartbeatMs < bootEpochMs - 5_000) {
+            logSink().log("Mode restore skipped: no same-boot heartbeat "
+                    + "(reboot or first start); staying on Stock unless "
+                    + "boot reapply is on. Desired was "
+                    + ModeController.modeName(desired) + ".");
+            return;
+        }
+        sameBootRevival = true;
+        // Desired mode wins, including unknown caps: central
+        // reconciler reapplies verified instead of Checking.
+        heartbeatHandler.postDelayed(() ->
+                ModeController.ensureDesiredMode(this, "revival"), 750);
     }
 
     private String ownOomAdj() {
