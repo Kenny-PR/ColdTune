@@ -97,10 +97,11 @@ trigger can be turned on or off in Settings:
   Stable or Beta channel, daily auto-check). Downloads are verified
   and Android confirms every install.
 
-Current stable release: **v1.0.1** (versionCode: 56).
-Current beta: **v1.0.2-beta4** (versionCode: 84), with Memory Shield,
+Current stable release: **v1.0.2** (versionCode: 85), with the helper
+script that brings ColdTune back if Android closes it, Memory Shield,
 gentler Cache Guard, organized Settings, panel triggers, a steadier
 FPS HUD, Save log file, and Settings A-button / selection-ring fixes.
+Latest beta before stable: **v1.0.2-beta4** (versionCode: 84).
 
 ## Requirements
 
@@ -130,7 +131,7 @@ Android SDK (platform 34, build-tools 34.0.0).
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
 ./build.sh
-# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.2-beta4.apk
+# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.2.apk
 # Override the output path with OUT=/path/to/ColdTune.apk ./build.sh
 ```
 

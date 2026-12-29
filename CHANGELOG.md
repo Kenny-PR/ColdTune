@@ -4,6 +4,36 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.2 (stable)
+
+versionCode: 85
+
+- Helper script: a small script runs outside the app. If Android
+  closes ColdTune while you play, the script opens ColdTune again
+  in a few seconds and puts back the mode you picked. The FPS
+  number also comes back if you had it on.
+- Memory Shield (off by default, AYN Odin2 Portal only): helps
+  Android close background apps before it closes your game or
+  ColdTune in heavy games. Background apps may close sooner.
+  Turn it off before a system update (OTA) or uninstalling.
+- Cache Guard is gentler: far fewer cache drops, only when
+  available RAM is truly low, with longer waits between drops.
+- Settings is organized into five groups (Quick Panel,
+  Performance, Memory, Display, App). The A button opens exactly
+  the item the selection ring is on, and the ring no longer
+  flashes on the first option or floats when going back or
+  opening About.
+- Panel triggers: M1/M2, both sticks L3+R3, and an optional
+  floating button.
+- English labels everywhere: CPU clusters read
+  Efficiency / Performance / Prime.
+- FPS HUD stays visible in game instead of disappearing until
+  you touch the screen.
+- Save log file creates a .log file you can share, instead of
+  copy-pasting a long report.
+- Compatibility: ColdTune is made for the AYN Odin2 Portal only.
+  Other devices are not confirmed to work, even if the app opens.
+
 ## Changelog — v1.0.2-beta4 (pre-release)
 
 versionCode: 84

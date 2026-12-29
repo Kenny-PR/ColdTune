@@ -3064,7 +3064,7 @@ public class MainActivity extends Activity {
                 "Create a .log file to share", chevronIcon(),
                 this::copyReport, 44));
         appPage.addView(settingsRowH("About ColdTune",
-                "Version 1.0.2-beta4 · Created by Kenny-PR",
+                "Version 1.0.2 · Created by Kenny-PR",
                 chevronIcon(), () -> openChildSheet(aboutSheet, 4), 44));
         settingsPages[5] = appPage;
         pages.addView(appPage, new FrameLayout.LayoutParams(
@@ -3484,7 +3484,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2-beta4 · AYN Odin2 Portal", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2 · AYN Odin2 Portal", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
