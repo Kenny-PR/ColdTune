@@ -3,6 +3,7 @@ package dev.kenjiro.coldtune;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.provider.Settings;
 import android.service.quicksettings.TileService;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -22,6 +23,81 @@ public final class ModeController {
     private static final String PREFS = "coldtune_prefs";
     private static final String KEY_BOOT = "bootReapply";
     private static final String KEY_LAST = "lastMode";
+    // Custom crash safety (Kenjiro code94): Custom is NEVER
+    // reapplied after a device reboot. The boot count when Custom
+    // was verified (and while its apply is pending) must match
+    // the current boot, or desired mode falls back to Stock.
+    private static final String KEY_CUSTOM_BOOT = "customBootCount";
+    private static final String KEY_CUSTOM_PENDING_BOOT =
+            "customApplyPendingBootCount";
+    private static final String KEY_CUSTOM_NOTICE =
+            "customRestartNotice";
+    public static final String CUSTOM_RESTART_NOTICE =
+            "Custom was not reapplied after restart. Started in Stock.";
+
+    public static int bootCount(Context ctx) {
+        try {
+            return Settings.Global.getInt(ctx.getContentResolver(),
+                    Settings.Global.BOOT_COUNT, -1);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** True when Custom was verified/pending in a previous boot:
+     *  console crashed, rebooted, or lost power with Custom
+     *  active or mid-apply. Same-boot app kills are NOT blocked:
+     *  helper-script revival still reapplies Custom. */
+    public static boolean customBlockedAfterRestart(Context ctx) {
+        int cur = bootCount(ctx);
+        if (cur < 0) return false; // BootReceiver clearing is fallback
+        int applied = prefs(ctx).getInt(KEY_CUSTOM_BOOT, -1);
+        int pending = prefs(ctx).getInt(KEY_CUSTOM_PENDING_BOOT, -1);
+        return (applied >= 0 && applied != cur)
+                || (pending >= 0 && pending != cur);
+    }
+
+    /** Record the Stock fallback once: keep the saved Custom
+     *  profile values, clear Custom as desired/active target,
+     *  leave a plain notice for app/panel to show. */
+    public static synchronized boolean noteCustomRestartFallback(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        boolean wasCustom = TuneEngine.CUSTOM_ID.equals(
+                p.getString(KEY_LAST, ""))
+                || TuneEngine.CUSTOM_ID.equals(
+                        TuneEngine.loadState(ctx).activeModeId)
+                || p.getInt(KEY_CUSTOM_PENDING_BOOT, -1) >= 0;
+        if (!wasCustom && !customBlockedAfterRestart(ctx)) return false;
+        p.edit().putString(KEY_LAST, "")
+                .putInt(KEY_CUSTOM_PENDING_BOOT, -1)
+                .putBoolean(KEY_CUSTOM_NOTICE, true)
+                .apply();
+        return true;
+    }
+
+    public static boolean consumeCustomRestartNotice(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        if (!p.getBoolean(KEY_CUSTOM_NOTICE, false)) return false;
+        p.edit().putBoolean(KEY_CUSTOM_NOTICE, false).apply();
+        return true;
+    }
+
+    /** BootReceiver entry: Custom after restart -> Stock. */
+    public static boolean handleCustomAfterBoot(Context ctx) {
+        if (!customBlockedAfterRestart(ctx)
+                && lastMode(ctx) != TuneEngine.MODE_CUSTOM
+                && prefs(ctx).getInt(KEY_CUSTOM_PENDING_BOOT, -1) < 0) {
+            return false;
+        }
+        boolean noted = noteCustomRestartFallback(ctx);
+        if (noted) {
+            String prev = TuneEngine.loadActionLog(ctx);
+            TuneEngine.saveActionLog(ctx, (prev == null ? "" : prev)
+                    + CUSTOM_RESTART_NOTICE
+                    + " Custom profile kept; press Custom to reapply.\n");
+        }
+        return noted;
+    }
 
     /** Shared with the engine: true while any apply/restore runs
      *  (app, tile, boot, notification). Detection reads it to avoid
@@ -31,7 +107,7 @@ public final class ModeController {
     private ModeController() { }
 
     /** English mode names (engine ids/logic unchanged). */
-    public static final String[] MODE_NAMES_EN = {"Cold", "Balanced", "Performance", "Stock", "Auto"};
+    public static final String[] MODE_NAMES_EN = {"Cold", "Balanced", "Performance", "Stock", "Auto", "Custom"};
 
     public static String modeName(int mode) {
         return mode >= 0 && mode < MODE_NAMES_EN.length ? MODE_NAMES_EN[mode] : "Unknown";
@@ -232,19 +308,33 @@ public final class ModeController {
         prefs(ctx).edit().putBoolean(KEY_BOOT, on).apply();
     }
 
-    /** Last verified non-Stock mode index, or -1 (none / Stock). */
+    /** Last verified non-Stock mode index (incl. Custom), or -1. */
     public static int lastMode(Context ctx) {
         String id = prefs(ctx).getString(KEY_LAST, "");
         int idx = TuneEngine.modeIndex(id == null ? "" : id);
-        return idx >= 0 && idx < 3 ? idx : -1;
+        return (idx >= 0 && idx < 3) || idx == TuneEngine.MODE_CUSTOM
+                ? idx : -1;
+    }
+    public static boolean isManualMode(int mode) {
+        return (mode >= 0 && mode < 3) || mode == TuneEngine.MODE_CUSTOM;
+    }
+    public static String modeId(int mode) {
+        if (mode == TuneEngine.MODE_CUSTOM) return TuneEngine.CUSTOM_ID;
+        if (mode == TuneEngine.MODE_AUTO) return TuneEngine.AUTO_ID;
+        return mode >= 0 && mode < TuneEngine.MODE_IDS.length
+                ? TuneEngine.MODE_IDS[mode] : "";
     }
 
     /** Record a verified outcome. Stock clears the boot-reapply target. */
     public static void recordVerifiedMode(Context ctx, int mode) {
-        prefs(ctx).edit()
-                .putString(KEY_LAST, mode >= 0 && mode < 3
-                        ? TuneEngine.MODE_IDS[mode] : "")
-                .apply();
+        SharedPreferences.Editor ed = prefs(ctx).edit()
+                .putString(KEY_LAST, isManualMode(mode) ? modeId(mode) : "");
+        if (mode == TuneEngine.MODE_CUSTOM) {
+            ed.putInt(KEY_CUSTOM_BOOT, bootCount(ctx));
+            ed.putInt(KEY_CUSTOM_PENDING_BOOT, -1);
+            ed.putBoolean(KEY_CUSTOM_NOTICE, false);
+        }
+        ed.apply();
     }
 
     /** Mode the user set, surviving kills: Auto if left on, else
@@ -255,8 +345,19 @@ public final class ModeController {
             return TuneEngine.MODE_AUTO;
         }
         int idx = TuneEngine.modeIndex(st.activeModeId);
-        if (idx >= 0 && idx < 3) return idx;
-        return lastMode(ctx);
+        if (idx == TuneEngine.MODE_CUSTOM
+                && customBlockedAfterRestart(ctx)) {
+            noteCustomRestartFallback(ctx);
+            return -1; // Stock after restart, never Custom
+        }
+        if (isManualMode(idx)) return idx;
+        int last = lastMode(ctx);
+        if (last == TuneEngine.MODE_CUSTOM
+                && customBlockedAfterRestart(ctx)) {
+            noteCustomRestartFallback(ctx);
+            return -1;
+        }
+        return last;
     }
 
     /** Desired mode currently being restored, or -1. UI shows this
@@ -266,6 +367,16 @@ public final class ModeController {
     public static volatile String lastRestoreError = "";
     private static final AtomicBoolean ENSURING = new AtomicBoolean(false);
     private static volatile long lastEnsureFailedMs;
+    // Code114 loop guard: one desired-mode attempt per detection
+    // signature per cooldown, success or failure. Panel open +
+    // panel detection + heartbeat fired 3 Custom reapplies in one
+    // second because clamped caps "verified" yet detection read
+    // Stock. A changed desired mode or changed real mode is a new
+    // signature and may act at once.
+    private static volatile long lastEnsureAttemptMs;
+    private static volatile String lastEnsureSignature = "";
+    private static final long ENSURE_COOLDOWN_MS = 20_000;
+    private static final String KEY_STOCK_BOOT_FIX = "stockBootFixBootCount";
 
     /**
      * Desired mode wins (Kenjiro, 2026-12-28 20:10): on revival or
@@ -278,9 +389,14 @@ public final class ModeController {
      */
     public static void ensureDesiredMode(Context ctx, String reason) {
         final Context app = ctx.getApplicationContext();
+        // Code116: panel/app/revival desired check also unsticks a
+        // pinned-idle pwrlevel range (cooldown inside, Portal only).
+        TuneEngine.unstickPwrlevelAsync(app, reason);
         int desired = desiredMode(app);
-        if (desired < 0 || desired == TuneEngine.MODE_STOCK) return;
-        if (System.currentTimeMillis() - lastEnsureFailedMs < 20_000) return;
+        if (desired < 0 || desired == TuneEngine.MODE_STOCK) {
+            ensureStockCap(app, reason);
+            return;
+        }
         if (!ENSURING.compareAndSet(false, true)) return;
         restoringDesiredMode = desired;
         new Thread(() -> {
@@ -302,6 +418,19 @@ public final class ModeController {
                 }
                 int real = currentRealMode(app);
                 if (real == want) return;
+                String signature = want + "|" + real;
+                long nowMs = System.currentTimeMillis();
+                if (signature.equals(lastEnsureSignature)
+                        && nowMs - lastEnsureAttemptMs < ENSURE_COOLDOWN_MS) {
+                    sink.log("Desired mode reapply suppressed (" + reason
+                            + "): same detection signature " + signature
+                            + " attempted " + (nowMs - lastEnsureAttemptMs)
+                            + " ms ago; cooldown "
+                            + ENSURE_COOLDOWN_MS + " ms, no loop.");
+                    return;
+                }
+                lastEnsureSignature = signature;
+                lastEnsureAttemptMs = nowMs;
                 long deadline = System.currentTimeMillis() + 10_000;
                 while (APPLYING.get()
                         && System.currentTimeMillis() < deadline) {
@@ -316,6 +445,20 @@ public final class ModeController {
                             + " but " + modeName(want)
                             + " was set; reapplying it verified.");
                     TuneEngine.Result r = applyVerified(app, want, sink);
+                    if (r.success) {
+                        int after = currentRealMode(app);
+                        if (after != want) {
+                            // Exact-verify success that detection cannot
+                            // classify is a failure, never a loop trigger.
+                            r = new TuneEngine.Result(false,
+                                    modeName(want) + " applied but detection reads "
+                                    + (after == TuneEngine.MODE_STOCK ? "Stock"
+                                            : after >= 0 ? modeName(after)
+                                            : "unknown")
+                                    + "; not reapplying again until cooldown "
+                                    + "or detection changes.");
+                        }
+                    }
                     sink.log("Desired mode restore "
                             + (r.success ? "verified: " + modeName(want)
                                     + " is active again."
@@ -344,6 +487,95 @@ public final class ModeController {
         }, "coldtune-desired-mode").start();
     }
 
+    /**
+     * Desired Stock boot fix (code114): AYN may boot GPU cap 615
+     * (or intermediate CPU caps) while desired is Stock/Custom
+     * fallback. Run one verified true-Stock restore per boot
+     * (CPU table + GPU 680). Marker is set only on exact success
+     * or already-exact caps, so a PServer-not-ready boot failure
+     * can retry on app/panel open under the same cooldown.
+     * OP3 unchanged (TuneEngine.stockDriftDetail returns null).
+     */
+    public static void ensureStockCap(Context ctx, String reason) {
+        final Context app = ctx.getApplicationContext();
+        // Code116: boot desired-Stock path unsticks pinned idle too,
+        // even when caps are already exact Stock.
+        TuneEngine.unstickPwrlevelAsync(app, reason);
+        int desired = desiredMode(app);
+        if (desired >= 0 && desired != TuneEngine.MODE_STOCK) return;
+        int boot = bootCount(app);
+        if (boot >= 0
+                && prefs(app).getInt(KEY_STOCK_BOOT_FIX, -1) == boot) return;
+        if (!ENSURING.compareAndSet(false, true)) return;
+        new Thread(() -> {
+            TuneEngine.LogSink sink = line -> {
+                String all = TuneEngine.loadActionLog(app);
+                TuneEngine.saveActionLog(app, (all == null ? "" : all)
+                        + line + "\n");
+            };
+            try {
+                if (desiredMode(app) >= 0
+                        && desiredMode(app) != TuneEngine.MODE_STOCK) return;
+                String drift = TuneEngine.stockDriftDetail(app);
+                if (drift == null) {
+                    if (boot >= 0) prefs(app).edit()
+                            .putInt(KEY_STOCK_BOOT_FIX, boot).apply();
+                    return;
+                }
+                String signature = "stock|" + drift;
+                long nowMs = System.currentTimeMillis();
+                if (signature.equals(lastEnsureSignature)
+                        && nowMs - lastEnsureAttemptMs < ENSURE_COOLDOWN_MS) {
+                    sink.log("Stock cap fix suppressed (" + reason
+                            + "): same drift attempted "
+                            + (nowMs - lastEnsureAttemptMs)
+                            + " ms ago; cooldown, no loop. " + drift);
+                    return;
+                }
+                lastEnsureSignature = signature;
+                lastEnsureAttemptMs = nowMs;
+                long deadline = System.currentTimeMillis() + 10_000;
+                while (APPLYING.get()
+                        && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(250);
+                }
+                if (!APPLYING.compareAndSet(false, true)) return;
+                try {
+                    sink.log("Desired Stock cap fix (" + reason
+                            + "): drift " + drift
+                            + "; restoring true Stock verified once this boot.");
+                    TuneEngine.prepareTrueStockOriginals(app);
+                    TuneEngine.Result r =
+                            applyVerified(app, TuneEngine.MODE_STOCK, sink);
+                    String after = TuneEngine.stockDriftDetail(app);
+                    boolean exact = r.success && after == null;
+                    sink.log("Desired Stock cap fix "
+                            + (exact ? "verified exact Stock (GPU 680)."
+                                    : "FAILED: " + english(r.message)
+                                            + (after != null
+                                                    ? " drift after=" + after
+                                                    : "")));
+                    if (exact) {
+                        lastRestoreError = "";
+                        if (boot >= 0) prefs(app).edit()
+                                .putInt(KEY_STOCK_BOOT_FIX, boot).apply();
+                    } else {
+                        lastEnsureFailedMs = System.currentTimeMillis();
+                        lastRestoreError = english(r.message);
+                    }
+                } finally {
+                    APPLYING.set(false);
+                }
+            } catch (Exception e) {
+                sink.log("Desired Stock cap fix ERROR: "
+                        + e.getClass().getSimpleName() + ": "
+                        + e.getMessage());
+            } finally {
+                ENSURING.set(false);
+            }
+        }, "coldtune-stock-cap").start();
+    }
+
     /** Real current mode by readback: 0..3, or -1 unknown/unregistered. */
     public static int currentRealMode(Context ctx) {
         TuneEngine.State s = TuneEngine.loadState(ctx);
@@ -368,9 +600,20 @@ public final class ModeController {
             AutoFps.stop();
             sink.log("Auto FPS stopped by manual mode selection.");
         }
+        if (mode == TuneEngine.MODE_CUSTOM) {
+            // Pending marker: a reboot/crash during this apply is
+            // detected next boot and falls back to Stock.
+            prefs(ctx).edit().putInt(KEY_CUSTOM_PENDING_BOOT,
+                    bootCount(ctx)).commit();
+        }
         TuneEngine.Result r = mode == TuneEngine.MODE_STOCK
                 ? TuneEngine.restoreStock(ctx, sink)
+                : mode == TuneEngine.MODE_CUSTOM
+                ? TuneEngine.applyCustom(ctx, sink)
                 : TuneEngine.applyMode(ctx, mode, sink);
+        if (mode == TuneEngine.MODE_CUSTOM && !r.success) {
+            prefs(ctx).edit().putInt(KEY_CUSTOM_PENDING_BOOT, -1).apply();
+        }
         if (r.success) recordVerifiedMode(ctx, mode);
         requestTileUpdate(ctx);
         return r;

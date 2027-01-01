@@ -1,5 +1,7 @@
 package dev.kenjiro.coldtune;
 
+import android.app.ActivityManager;
+import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -7,6 +9,7 @@ import android.content.SharedPreferences;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.Parcel;
 import android.provider.Settings;
 import android.system.Os;
@@ -30,8 +33,14 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * ColdTune core engine (MVP, 4 modes).
  *
  * SAFETY CONTRACT: the only sysfs writes ever made are scaling_min_freq /
- * scaling_max_freq for policy0/3/7 and GPU max_gpuclk, and the only chmods
- * are those same 6 CPU nodes, performed by shell scripts launched through
+ * scaling_max_freq for policy0/3/7, GPU max_gpuclk, and (code119
+ * test, Portal only, pinned 8/8 + temp<75C) restoring a pinned-idle
+ * KGSL pwrlevel range by writing ONLY max_pwrlevel=0 (fastest bound;
+ * min_pwrlevel=lowest slowest bound kept); and
+ * the only chmods are those same 6 CPU nodes plus (code117)
+ * max_pwrlevel
+ * (644 -> write -> 444, restored even on failure), performed by shell
+ * scripts launched through
  * PServer after explicit user confirmation. Mechanism proven on Kenjiro's
  * Portal 2 (v2 test, 2026-12-28): chmod owner-write (orig|0200), write,
  * chmod protected read-only (orig & ~0222) so AYN firmware cannot rewrite;
@@ -65,6 +74,31 @@ public final class TuneEngine {
     /** Auto FPS (v1.7.0): ladder steps applied via applyCaps; not a fixed mode row. */
     public static final int MODE_AUTO = 4;
     public static final String AUTO_ID = "auto";
+    /** Custom tune (code94): one saved user profile, first-class
+     *  desired mode like the presets. CPU slider steps are the
+     *  real Auto-ladder cluster tuples plus Stock, so all three
+     *  clusters scale together on real table frequencies and the
+     *  floor is Cold. GPU steps are the real Portal steps. */
+    public static final int MODE_CUSTOM = 5;
+    public static final String CUSTOM_ID = "custom";
+    public static final long[][] CUSTOM_CPU_CAPS = {
+            {1459200L, 1785600L, 1843200L},
+            {1555200L, 1920000L, 1977600L},
+            {1555200L, 2054400L, 2092800L},
+            {1670400L, 2188800L, 2227200L},
+            {1785600L, 2323200L, 2342400L},
+            {1785600L, 2323200L, 2476800L},
+            {1900800L, 2457600L, 2592000L},
+            {2016000L, 2592000L, 2726400L},
+            {2016000L, 2803200L, 2956800L}};
+    public static final long[] CUSTOM_GPU_STEPS = {
+            348000000L, 401000000L, 475000000L,
+            550000000L, 615000000L, 680000000L};
+    public static final int CUSTOM_CPU_STEPS = CUSTOM_CPU_CAPS.length;
+    public static final int CUSTOM_GPU_STEP_COUNT = CUSTOM_GPU_STEPS.length;
+    /** Default Custom = Balanced limits until the user saves. */
+    public static final int CUSTOM_DEFAULT_CPU_STEP = 2;
+    public static final int CUSTOM_DEFAULT_GPU_STEP = 3;
 
     public static final String[] MODE_IDS = {"frio", "equilibrado", "rendimiento", "stock"};
     public static final String[] MODE_NAMES = {"Cold", "Balanced", "Performance", "Stock"};
@@ -235,15 +269,95 @@ public final class TuneEngine {
      *  because its captured Stock is the hardware stock. */
     public static long[] effectiveModeCaps(int mode, State st) {
         long[] caps = modeCaps(mode);
-        if (st != null && st.hasOriginals)
+        // Portal (code114): never silently clamp a requested cap to
+        // captured/AYN-intermediate originals and then claim exact
+        // verify -- that verified clamped caps detection could not
+        // classify, looping desired-mode reapply. OP3 baseline clamp
+        // stays (its Stock is unconfirmed).
+        if (isOp3() && st != null && st.hasOriginals)
             for (int i = 0; i < caps.length; i++)
                 caps[i] = Math.min(caps[i], st.originals[i * 2 + 1]);
         return caps;
     }
     public static long effectiveModeGpu(int mode, State st) {
         long gpu = modeGpu(mode);
-        return st != null && st.hasOriginals ? Math.min(gpu, st.originals[6]) : gpu;
+        return isOp3() && st != null && st.hasOriginals
+                ? Math.min(gpu, st.originals[6]) : gpu;
     }
+    // ---------- Custom profile (one saved user tune) ----------
+
+    public static int customCpuStep(Context ctx) {
+        int v = prefs(ctx).getInt("customCpuStep", CUSTOM_DEFAULT_CPU_STEP);
+        return Math.max(0, Math.min(CUSTOM_CPU_STEPS - 1, v));
+    }
+    public static int customGpuStep(Context ctx) {
+        int v = prefs(ctx).getInt("customGpuStep", CUSTOM_DEFAULT_GPU_STEP);
+        return Math.max(0, Math.min(CUSTOM_GPU_STEP_COUNT - 1, v));
+    }
+    public static boolean customSaved(Context ctx) {
+        return prefs(ctx).getBoolean("customSaved", false);
+    }
+    /** Persist the one Custom profile synchronously: a kill right
+     *  after Apply must not lose the user's chosen limits. */
+    public static void setCustomProfile(Context ctx, int cpuStep, int gpuStep) {
+        prefs(ctx).edit()
+                .putInt("customCpuStep",
+                        Math.max(0, Math.min(CUSTOM_CPU_STEPS - 1, cpuStep)))
+                .putInt("customGpuStep",
+                        Math.max(0, Math.min(CUSTOM_GPU_STEP_COUNT - 1, gpuStep)))
+                .putBoolean("customSaved", true)
+                .commit();
+    }
+    public static long[] customCapsForStep(Context ctx, int cpuStep) {
+        cpuStep = Math.max(0, Math.min(CUSTOM_CPU_STEPS - 1, cpuStep));
+        if (!isOp3()) return CUSTOM_CPU_CAPS[cpuStep].clone();
+        // OP3 (unconfirmed): interpolate Cold->Stock over the same
+        // step count and snap DOWN to the live table, never above
+        // Stock; preflight still validates every cap.
+        Snapshot sn = readSnapshot(ctx);
+        long[] cold = modeCaps(MODE_FRIO);
+        long[] top = stockCaps();
+        double f = cpuStep / (double) (CUSTOM_CPU_STEPS - 1);
+        long[] caps = new long[2];
+        for (int i = 0; i < 2; i++) {
+            long target = cold[i] + (long) ((top[i] - cold[i]) * f);
+            caps[i] = snapDown(sn.avail[i], target);
+            if (caps[i] < cold[i]) caps[i] = cold[i];
+            if (caps[i] > top[i]) caps[i] = top[i];
+        }
+        return caps;
+    }
+    public static long customGpuForStep(Context ctx, int gpuStep) {
+        gpuStep = Math.max(0, Math.min(CUSTOM_GPU_STEP_COUNT - 1, gpuStep));
+        if (!isOp3()) return CUSTOM_GPU_STEPS[gpuStep];
+        double frac = CUSTOM_GPU_STEPS[gpuStep] / (double) STOCK_GPU;
+        long g = snapDown(cachedGpuAvail != null ? cachedGpuAvail : OP3_GPU_STEPS,
+                (long) (stockGpu() * frac));
+        return g > 0 ? g : stockGpu();
+    }
+    public static long[] customCaps(Context ctx) {
+        return customCapsForStep(ctx, customCpuStep(ctx));
+    }
+    public static long customGpu(Context ctx) {
+        return customGpuForStep(ctx, customGpuStep(ctx));
+    }
+    /** Exact Custom readback (all CPU caps + GPU). */
+    public static boolean exactCustom(Context ctx, long[][] vals) {
+        long[] caps = customCaps(ctx);
+        if (vals[3][1] != customGpu(ctx)) return false;
+        for (int i = 0; i < policyCount(); i++)
+            if (vals[i][1] != caps[i]) return false;
+        return true;
+    }
+    public static String customSummary(Context ctx) {
+        long[] caps = customCaps(ctx);
+        return "cpuStep=" + customCpuStep(ctx)
+                + " gpuStep=" + customGpuStep(ctx)
+                + " saved=" + customSaved(ctx)
+                + " capsKhz=" + Arrays.toString(caps)
+                + " gpuHz=" + customGpu(ctx);
+    }
+
     /** True while any apply/restore (app, tile, boot, notification) runs.
      *  Detection must not recapture originals or clear state mid-apply. */
     public static final AtomicBoolean APPLY_IN_PROGRESS = new AtomicBoolean(false);
@@ -399,9 +513,16 @@ public final class TuneEngine {
             if (min <= 0 || max <= 0 || min > max || max > stockCaps()[i]) return false;
         }
         if (s.originals[6] <= 0 || s.originals[6] > stockGpu()) return false;
-        // Portal 2 Stock GPU is known exactly: a recorded GPU below
-        // 680 MHz is a mode/Auto leftover, not Stock originals.
-        if (!isOp3() && s.originals[6] != STOCK_GPU) return false;
+        // Portal 2 Stock is known exactly (code114): recorded caps
+        // below the Stock table are mode/Auto/AYN-intermediate
+        // leftovers, never Stock originals. Capturing 1555/1651/1248
+        // as originals clamped Custom verify to caps detection read
+        // as Stock, looping reapply 3x in one second (2026-12-31 log).
+        if (!isOp3()) {
+            if (s.originals[6] != STOCK_GPU) return false;
+            for (int i = 0; i < 3; i++)
+                if (s.originals[i * 2 + 1] != STOCK_CAPS[i]) return false;
+        }
         if (capsModeLike(originalCaps(s), s.originals[6])) return false;
         return true;
     }
@@ -442,14 +563,23 @@ public final class TuneEngine {
     }
 
     public static int modeIndex(String id) {
+        if (AUTO_ID.equals(id)) return MODE_AUTO;
+        if (CUSTOM_ID.equals(id)) return MODE_CUSTOM;
         for (int i = 0; i < MODE_IDS.length; i++) if (MODE_IDS[i].equals(id)) return i;
         return -1;
+    }
+    /** Display name for any mode index incl. Auto/Custom. */
+    public static String modeNameForIndex(int mode) {
+        if (mode == MODE_AUTO) return "Auto";
+        if (mode == MODE_CUSTOM) return "Custom";
+        return mode >= 0 && mode < MODE_NAMES.length ? MODE_NAMES[mode] : "Unknown";
     }
 
     /** English display name for an internal mode id (ids stay stable
      *  for saved state; they are never shown to the user). */
     public static String modeDisplayName(String id) {
         if (AUTO_ID.equals(id)) return "Auto";
+        if (CUSTOM_ID.equals(id)) return "Custom";
         int i = modeIndex(id == null ? "" : id);
         return i >= 0 ? MODE_NAMES[i] : "none";
     }
@@ -517,10 +647,24 @@ public final class TuneEngine {
         return false;
     }
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, String>
+            propCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * getprop with a hard timeout and caching (code87 ANR fix:
+     * this used to spawn a process and waitFor() with no timeout,
+     * and callers include main-thread Settings refreshes).
+     * ro.* properties never change within a boot, so cache them.
+     */
     public static String getProp(String name) {
-        if ("ro.soc.model".equals(name) && cachedSoc != null) return cachedSoc;
+        if (name.startsWith("ro.")) {
+            String hit = propCache.get(name);
+            if (hit != null) return hit;
+        }
+        String out;
+        Process p = null;
         try {
-            Process p = new ProcessBuilder("getprop", name)
+            p = new ProcessBuilder("getprop", name)
                     .redirectErrorStream(true).start();
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(
@@ -528,14 +672,19 @@ public final class TuneEngine {
                 String line;
                 while ((line = br.readLine()) != null) sb.append(line);
             }
-            p.waitFor();
+            if (!p.waitFor(600, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+                return "no legible (timeout)";
+            }
             String v = sb.toString().trim();
-            String out = v.isEmpty() ? "(vacío)" : v;
-            if ("ro.soc.model".equals(name)) cachedSoc = out;
-            return out;
+            out = v.isEmpty() ? "(vacío)" : v;
         } catch (Exception e) {
+            if (p != null) p.destroyForcibly();
             return "no legible (" + e.getClass().getSimpleName() + ")";
         }
+        if (name.startsWith("ro.")) propCache.put(name, out);
+        if ("ro.soc.model".equals(name)) cachedSoc = out;
+        return out;
     }
 
     public static IBinder pServerBinder() throws Exception {
@@ -586,6 +735,19 @@ public final class TuneEngine {
         return vals;
     }
 
+    /** Live prime CPU (kHz) + GPU (Hz) current frequencies for
+     *  display dots. Two direct sysfs reads only; -1 when a node
+     *  is unreadable so callers hide the dot instead of faking a
+     *  value. Never transacts with PServer. */
+    public static long[] readLiveFreq() {
+        String[] pol = policies();
+        Long cpu = parseLong(readFile(CPUFREQ_DIR + "/"
+                + pol[pol.length - 1] + "/scaling_cur_freq").value);
+        Long gpu = parseLong(readFile(KGSL_DIR + "/gpuclk").value);
+        return new long[]{cpu != null ? cpu : -1L,
+                gpu != null ? gpu : -1L};
+    }
+
     public static int[] readModes() {
         int[] modes = new int[6];
         for (int i = 0; i < policyCount(); i++) {
@@ -621,8 +783,8 @@ public final class TuneEngine {
     }
 
     private static final Object PRIV_LOCK = new Object();
-    private static Snapshot cachedPriv;
-    private static long cachedPrivAt;
+    private static volatile Snapshot cachedPriv;
+    private static volatile long cachedPrivAt;
 
     private static Snapshot directSnapshot() {
         Snapshot sn = new Snapshot();
@@ -687,9 +849,33 @@ public final class TuneEngine {
         return readSnapshotFresh(ctx);
     }
 
+    private static final AtomicBoolean privWarmRunning = new AtomicBoolean(false);
+
     /** Uncached snapshot; verification polling always uses this. */
     public static Snapshot readSnapshotFresh(Context ctx) {
         Snapshot direct = directSnapshot();
+        if (ctx != null && !snapshotComplete(direct)
+                && Looper.myLooper() == Looper.getMainLooper()) {
+            // ANR fix (code87): the privileged fallback transacts
+            // with PServer and polls up to 2 s. Never do that on
+            // the main thread (ticker/updateBars/detection run
+            // there every 500 ms-2 s). Return the direct read now
+            // and warm the privileged cache in the background;
+            // the next tick picks it up.
+            Snapshot priv = cachedPriv;
+            if (priv != null
+                    && System.currentTimeMillis() - cachedPrivAt < 1200) {
+                return priv;
+            }
+            if (privWarmRunning.compareAndSet(false, true)) {
+                final Context app = ctx.getApplicationContext();
+                new Thread(() -> {
+                    try { readSnapshotFresh(app); }
+                    finally { privWarmRunning.set(false); }
+                }, "coldtune-priv-snapshot").start();
+            }
+            return direct;
+        }
         if (ctx == null || snapshotComplete(direct) || !pServerAlive()) {
             cachedSnapshot = direct;
             cachedSnapshotAt = System.currentTimeMillis();
@@ -939,6 +1125,8 @@ public final class TuneEngine {
         // by definition: unreadable/odd mins or tables must not reject.
         if (stockCaps(sn.vals)) return true;
         if (matchMode(sn.vals) >= 0 || snapshotModeLike(sn)) return false;
+        // Custom caps (incl. Stock CPU + lowered GPU) are a mode,
+        // never a Stock baseline to capture as originals.
         // Caps are authoritative. Unreadable mins/tables/related (post-
         // reboot 0660 nodes, PServer readback timeout under RAM pressure,
         // revival) must not turn coherent caps into UNKNOWN/Unregistered:
@@ -1021,7 +1209,7 @@ public final class TuneEngine {
      */
     private static boolean refreshOriginalsFromStock(State s, Snapshot sn) {
         if (snapshotModeLike(sn)) return false;
-        if (!isOp3() && sn.vals[3][1] != STOCK_GPU) return false;
+        if (!isOp3() && !stockCaps(sn.vals)) return false;
         for (int i = 0; i < policyCount(); i++) {
             if (sn.vals[i][1] <= 0
                     || (sn.vals[i][0] > 0 && sn.vals[i][0] > sn.vals[i][1])) return false;
@@ -1082,6 +1270,20 @@ public final class TuneEngine {
             }
             return d;
         }
+        // Custom chosen by the user wins over a preset with the
+        // same values: exact Custom caps + persisted Custom is
+        // Custom, even if it equals Cold/Balanced/Performance.
+        if (CUSTOM_ID.equals(s.activeModeId) && exactCustom(ctx, vals)) {
+            boolean recovered = recoverOriginalsForMode(s, sn);
+            if (recovered) {
+                d.detail = "Recovered Stock originals after lost/corrupt state. "
+                        + capsLine(vals);
+                persistState(ctx, s);
+            }
+            d.kind = Detected.MODE;
+            d.mode = MODE_CUSTOM;
+            return d;
+        }
         int m = matchMode(vals, s);
         if (m >= 0) {
             // Exact mode caps are coherent by definition: never
@@ -1115,6 +1317,19 @@ public final class TuneEngine {
                     + capsLine(vals);
             if (recovered || !AUTO_ID.equals(s.activeModeId)) {
                 s.activeModeId = AUTO_ID;
+                persistState(ctx, s);
+            }
+            return d;
+        }
+        // Exact saved Custom caps classify as Custom (never as a
+        // capturable Stock baseline), even if the persisted active
+        // id was lost in a kill.
+        if (customSaved(ctx) && exactCustom(ctx, vals)) {
+            boolean recovered = recoverOriginalsForMode(s, sn);
+            d.kind = Detected.MODE;
+            d.mode = MODE_CUSTOM;
+            if (recovered || !CUSTOM_ID.equals(s.activeModeId)) {
+                s.activeModeId = CUSTOM_ID;
                 persistState(ctx, s);
             }
             return d;
@@ -1243,6 +1458,26 @@ public final class TuneEngine {
      *  Recorded original modes are kept when present (see refresh). */
     public static String captureOriginalsInto(Context ctx, State s, StringBuilder log) {
         Snapshot sn = readSnapshot(ctx);
+        // Portal code114: AYN intermediate caps (e.g. 1555/1651/1248,
+        // GPU 680) are coherent baseline-like but are NOT Stock.
+        // Keep valid known-Stock originals, or recover them; never
+        // capture intermediate caps as originals to clamp against.
+        if (!isOp3() && !stockCaps(sn.vals)) {
+            if (s.hasOriginals && originalsValid(s) && s.hasOriginalModes) {
+                if (log != null) log.append(
+                        "kept known Stock originals; intermediate caps "
+                        + capsLine(sn.vals) + " not captured\n");
+                return null;
+            }
+            if (recoverOriginalsForMode(s, sn)) {
+                if (log != null) log.append(
+                        "recovered known Stock originals; intermediate caps "
+                        + capsLine(sn.vals) + " not captured\n");
+                return null;
+            }
+            return "Current limits are not exact Stock; not capturing "
+                    + "them as originals. " + capsLine(sn.vals);
+        }
         // Never capture a ColdTune mode/Auto profile as Stock
         // originals, whatever the caller believed the state was.
         if (snapshotModeLike(sn) || matchMode(sn.vals) >= 0
@@ -1503,6 +1738,12 @@ public final class TuneEngine {
                     .append('/').append(octal(modes[i * 2 + 1]));
         }
         line.append(" | GPU clk=").append(vals[3][0]).append(" max=").append(vals[3][1]);
+        // code115 probe: direct-only devfreq/pwrlevel on apply samples
+        line.append(" devfreqCur=").append(probeVal(KGSL_DIR + "/devfreq/cur_freq"))
+            .append(" devfreqMin=").append(probeVal(KGSL_DIR + "/devfreq/min_freq"))
+            .append(" devfreqMax=").append(probeVal(KGSL_DIR + "/devfreq/max_freq"))
+            .append(" minPwrlevel=").append(probeVal(KGSL_DIR + "/min_pwrlevel"))
+            .append(" maxPwrlevel=").append(probeVal(KGSL_DIR + "/max_pwrlevel"));
         return line.toString();
     }
 
@@ -1708,7 +1949,7 @@ public final class TuneEngine {
                 sink.log("Aplicar rechazado: " + msg);
                 return new Result(false, msg);
             }
-            sink.log("Cambio de modo desde " + MODE_NAMES[d.mode] + " a " + MODE_NAMES[mode]
+            sink.log("Cambio de modo desde " + modeNameForIndex(d.mode) + " a " + MODE_NAMES[mode]
                     + "; originales conservados, no se recapturan.");
         }
         File dir = filesDir(ctx);
@@ -1731,6 +1972,7 @@ public final class TuneEngine {
             s.activeModeId = MODE_IDS[mode];
             persistState(ctx, s);
             sink.log("VEREDICTO: " + MODE_NAMES[mode] + " aplicado y verificado.");
+            unstickPwrlevelIfPinned(ctx, "apply-" + MODE_IDS[mode], true, sink);
             scheduleRepinCheck(ctx, generation, effectiveModeCaps(mode, s), effectiveModeGpu(mode, s),
                     MODE_IDS[mode], MODE_IDS[mode], sink);
             return new Result(true, MODE_NAMES[mode] + " activo y verificado. "
@@ -1816,11 +2058,27 @@ public final class TuneEngine {
      */
     public static Result applyCaps(Context ctx, long[] caps, long gpu,
                                    String label, LogSink sink) {
+        return applyCapsAs(ctx, caps, gpu, label, AUTO_ID, sink);
+    }
+
+    /** Apply the saved Custom profile through the same verified
+     *  caps path as Auto steps, recorded as Custom. */
+    public static Result applyCustom(Context ctx, LogSink sink) {
+        long[] caps = customCaps(ctx);
+        long gpu = customGpu(ctx);
+        sink.log("Custom apply: " + customSummary(ctx));
+        return applyCapsAs(ctx, caps, gpu, "Custom", CUSTOM_ID, sink);
+    }
+
+    private static Result applyCapsAs(Context ctx, long[] caps, long gpu,
+                                      String label, String activeId,
+                                      LogSink sink) {
         long start = System.nanoTime();
         long generation = APPLY_GENERATION.incrementAndGet();
         APPLY_IN_PROGRESS.set(true);
         try {
-            Result r = applyCapsInternal(ctx, caps, gpu, label, generation, sink);
+            Result r = applyCapsInternal(ctx, caps, gpu, label, activeId,
+                    generation, sink);
             logDuration(sink, label, start, r.success);
             return r;
         } finally {
@@ -1829,20 +2087,40 @@ public final class TuneEngine {
     }
 
     private static Result applyCapsInternal(Context ctx, long[] caps, long gpu,
-                                            String label, long generation,
+                                            String label, String activeId,
+                                            long generation,
                                             LogSink sink) {
         {
             for (int i = 0; i < policyCount(); i++) {
                 if (caps[i] < floor(i) || caps[i] > stockCaps()[i])
-                    return new Result(false, "Auto step refused: cap out of safe range.");
+                    return new Result(false, label + " refused: cap out of safe range.");
             }
             if (gpu <= 0 || gpu > stockGpu())
-                return new Result(false, "Auto step refused: GPU above 680 MHz.");
+                return new Result(false, label + " refused: GPU above Stock.");
             State s = loadState(ctx);
             Detection d = detect(ctx, s);
-            if (d.kind == Detected.UNREGISTERED || d.kind == Detected.UNKNOWN) {
-                sink.log("Auto step rejected: " + d.detail);
+            if (d.kind == Detected.UNREGISTERED) {
+                sink.log(label + " rejected: " + d.detail);
                 return new Result(false, d.detail);
+            }
+            if (d.kind == Detected.UNKNOWN) {
+                // Desired mode wins (same as applyMode): unknown
+                // caps after a kill/AYN reset must not lock out
+                // Custom/Auto reapply when originals are valid or
+                // recoverable known Portal Stock. Preflight still
+                // validates every cap against live tables.
+                Snapshot sn0 = readSnapshot(ctx);
+                boolean recovered = recoverOriginalsForMode(s, sn0);
+                if (recovered) persistState(ctx, s);
+                if (!s.hasOriginals || !originalsValid(s)
+                        || !s.hasOriginalModes) {
+                    sink.log(label + " rejected: unknown caps without "
+                            + "valid originals. " + d.detail);
+                    return new Result(false, d.detail);
+                }
+                sink.log("Desired mode wins: unknown caps do not block "
+                        + label + "; originals kept.");
+                d.kind = Detected.MODE;
             }
             StringBuilder log = new StringBuilder();
             String refusal = preflightCaps(ctx, caps, gpu, log);
@@ -1856,14 +2134,23 @@ public final class TuneEngine {
                 s.activeModeId = "";
                 persistState(ctx, s);
             } else if (!s.hasOriginals || !s.hasOriginalModes) {
-                return new Result(false, "Auto step refused: originals missing.");
+                return new Result(false, label + " refused: originals missing.");
             }
-            // Never raise above the captured baseline (AYN intermediate
-            // caps included): Auto only lowers from what was found.
+            // OP3 only: never raise above the captured baseline.
+            // Portal code114 applies the exact requested caps and
+            // verifies those exact caps; a silent clamp to AYN
+            // intermediate originals verified caps detection then
+            // read as Stock, looping desired-mode reapply.
             caps = caps.clone();
-            for (int i = 0; i < policyCount(); i++)
-                caps[i] = Math.min(caps[i], s.originals[i * 2 + 1]);
-            gpu = Math.min(gpu, s.originals[6]);
+            if (isOp3()) {
+                for (int i = 0; i < policyCount(); i++)
+                    caps[i] = Math.min(caps[i], s.originals[i * 2 + 1]);
+                gpu = Math.min(gpu, s.originals[6]);
+            } else {
+                sink.log(label + " exact caps requested cpuKhz="
+                        + Arrays.toString(caps) + " gpuHz=" + gpu
+                        + " (no baseline clamp on Portal)");
+            }
             final long[] stepCaps = caps;
             final long stepGpu = gpu;
             File dir = filesDir(ctx);
@@ -1873,7 +2160,7 @@ public final class TuneEngine {
                             GPU_NODE, stepCaps, stepGpu, label, s), sink)
                     & writeTextFile(new File(dir, "restore.sh"),
                     buildRestoreScript(dir.getAbsolutePath(), CPUFREQ_DIR, GPU_NODE, s), sink);
-            if (!wrote) return new Result(false, "Could not write Auto scripts.");
+            if (!wrote) return new Result(false, "Could not write " + label + " scripts.");
             transactPServer("sh " + dir.getAbsolutePath() + "/apply.sh", sink);
             PollResult pr = pollVerify(ctx, 2000,
                     x -> capsMismatch(stepCaps, stepGpu, x.vals, x.modes));
@@ -1881,15 +2168,41 @@ public final class TuneEngine {
                     + pr.elapsedMs + " ms", pr.sn.vals, pr.sn.modes));
             String mismatch = pr.mismatch;
             if (mismatch.isEmpty()) {
-                s.activeModeId = AUTO_ID;
+                s.activeModeId = activeId;
                 persistState(ctx, s);
                 sink.log("VEREDICTO: " + label + " aplicado y verificado.");
+                unstickPwrlevelIfPinned(ctx, "apply-" + label, true, sink);
                 scheduleRepinCheck(ctx, generation, stepCaps, stepGpu, label,
-                        AUTO_ID, sink);
+                        activeId, sink);
                 return new Result(true, label + " active and verified.");
             }
-            sink.log("Auto readback mismatch " + label + ": " + mismatch);
-            return new Result(false, "Auto step not verified (" + mismatch + ").");
+            sink.log(label + " readback mismatch: " + mismatch);
+            if (CUSTOM_ID.equals(activeId)) {
+                // Custom safety: a failed Custom apply never leaves
+                // partial caps. Restore Stock verified, same as a
+                // failed preset apply.
+                sink.log("Custom apply failed; restoring Stock so no "
+                        + "partial Custom caps remain.");
+                transactPServer("sh " + dir.getAbsolutePath()
+                        + "/restore.sh", sink);
+                PollResult rr = pollVerify(ctx, 2500,
+                        x -> restoreMismatch(s, x.vals, x.modes));
+                if (rr.mismatch.isEmpty()) {
+                    s.activeModeId = "";
+                    persistState(ctx, s);
+                    ModeController.recordVerifiedMode(ctx, MODE_STOCK);
+                    sink.log("VEREDICTO: Custom failed; Stock restored "
+                            + "and verified.");
+                    return new Result(false, "Custom could not be applied ("
+                            + mismatch + "). Stock was restored and verified.");
+                }
+                sink.log("Custom failure restore not verified: "
+                        + rr.mismatch);
+                return new Result(false, "Custom could not be applied ("
+                        + mismatch + ") and Stock restore was not verified ("
+                        + rr.mismatch + "). Tap Restore Stock.");
+            }
+            return new Result(false, label + " not verified (" + mismatch + ").");
         }
     }
 
@@ -1914,15 +2227,68 @@ public final class TuneEngine {
             if (!listContains(sn.avail[i], floor(i)))
                 return "Floor missing for " + clusterNames()[i] + ".";
             if (!listContains(sn.avail[i], caps[i]))
-                return "Auto cap " + caps[i] + " is not an available frequency for "
+                return "Cap " + caps[i] + " is not an available frequency for "
                         + clusterNames()[i] + ". Nothing applied.";
             long min = sn.vals[i][0], max = sn.vals[i][1];
             if (min <= 0 || max <= 0 || min > max)
                 return "Unexpected current values in " + clusterNames()[i] + ".";
         }
         if (!listContains(sn.gpuAvail, gpu))
-            return "Auto GPU " + gpu + " is not a GPU step. Nothing applied.";
+            return "GPU " + gpu + " is not a GPU step. Nothing applied.";
         return null;
+    }
+
+    /** Portal Stock drift detail, or null when exact Stock / OP3 /
+     *  unreadable. Desired-Stock boot fix (code114): AYN may boot
+     *  max_gpuclk=615 with Stock CPU caps; detection called that
+     *  Stock and wrote nothing. Live gpuclk is not drift. */
+    public static String stockDriftDetail(Context ctx) {
+        if (isOp3() || !tuningSupported()) return null;
+        Snapshot sn = readSnapshotFresh(ctx);
+        for (int i = 0; i < 3; i++)
+            if (sn.vals[i][1] <= 0) return null;
+        if (sn.vals[3][1] <= 0 || stockCaps(sn.vals)) return null;
+        return "caps=" + capsLine(sn.vals)
+                + " gpuClk=" + sn.vals[3][0] + " gpuMax=" + sn.vals[3][1]
+                + " expectedCpuKhz=" + Arrays.toString(STOCK_CAPS)
+                + " expectedGpuHz=" + STOCK_GPU;
+    }
+
+    /** Make recorded originals true Portal Stock (table CPU + GPU
+     *  680) before a Stock restore, keeping sane mins/modes. Old
+     *  intermediate originals (1555/1651/1248) must never be the
+     *  restore target. Returns false only on OP3. */
+    public static boolean prepareTrueStockOriginals(Context ctx) {
+        if (isOp3()) return false;
+        State s = loadState(ctx);
+        Snapshot sn = readSnapshot(ctx);
+        boolean changed = false;
+        for (int i = 0; i < 3; i++) {
+            if (s.originals[i * 2 + 1] != STOCK_CAPS[i]) changed = true;
+            s.originals[i * 2 + 1] = STOCK_CAPS[i];
+            long min = s.originals[i * 2];
+            if (min <= 0 || min > STOCK_CAPS[i]) {
+                min = sn.vals[i][0];
+                if (min <= 0 || min > STOCK_CAPS[i]) min = FLOORS[i];
+                s.originals[i * 2] = min;
+                changed = true;
+            }
+            for (int k = 0; k < 2; k++) {
+                if (s.originalModes[i * 2 + k] < 0
+                        || s.originalModes[i * 2 + k] > 0777) {
+                    s.originalModes[i * 2 + k] =
+                            sn.modes[i * 2 + k] >= 0
+                                    ? sn.modes[i * 2 + k] : 0444;
+                    changed = true;
+                }
+            }
+        }
+        if (s.originals[6] != STOCK_GPU) changed = true;
+        s.originals[6] = STOCK_GPU;
+        s.hasOriginals = true;
+        s.hasOriginalModes = true;
+        if (changed) persistState(ctx, s);
+        return true;
     }
 
     /** Restore Stock from captured originals; verify values + modes. */
@@ -1978,6 +2344,7 @@ public final class TuneEngine {
             s.activeModeId = "";
             persistState(ctx, s);
             sink.log("VEREDICTO: restauración verificada (valores y permisos): Stock restaurado.");
+            unstickPwrlevelIfPinned(ctx, "restore-stock", true, sink);
             return new Result(true, "Stock restaurado y verificado: valores y permisos "
                     + "originales de AYN.");
         }
@@ -2019,6 +2386,364 @@ public final class TuneEngine {
                 + " oomScoreAdj=" + (oom.isEmpty() ? "unreadable" : oom);
     }
 
+    private static final AtomicBoolean crashCaptureInstalled =
+            new AtomicBoolean(false);
+
+    /** Persist any uncaught crash so the next log proves crash vs
+     *  LMK kill (2026-12-29 force-close log had neither). */
+    static void installCrashCapture(Context ctx) {
+        if (!crashCaptureInstalled.compareAndSet(false, true)) return;
+        final Context app = ctx.getApplicationContext();
+        final Thread.UncaughtExceptionHandler prev =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((thread, err) -> {
+            try {
+                java.io.StringWriter sw = new java.io.StringWriter();
+                err.printStackTrace(new java.io.PrintWriter(sw));
+                String trace = sw.toString();
+                if (trace.length() > 6000) trace = trace.substring(0, 6000);
+                prefs(app).edit()
+                        .putString("lastCrash", System.currentTimeMillis()
+                                + " thread=" + thread.getName() + "\n" + trace)
+                        .commit();
+            } catch (Exception ignored) { }
+            if (prev != null) prev.uncaughtException(thread, err);
+        });
+    }
+
+    /** Last process exits from Android itself: LOW_MEMORY vs CRASH
+     *  vs SIGNALED, straight into every report. */
+    private static String exitReasonsSection(Context ctx, String ts) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(LogFmt.section("PROCESS EXITS"));
+        try {
+            ActivityManager am = (ActivityManager)
+                    ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            java.util.List<ApplicationExitInfo> exits = am == null ? null
+                    : am.getHistoricalProcessExitReasons(
+                            ctx.getPackageName(), 0, 3);
+            if (exits == null || exits.isEmpty()) {
+                sb.append(ts).append(" I/Exit: none recorded\n");
+            } else {
+                for (ApplicationExitInfo e : exits) {
+                    sb.append(ts).append(" I/Exit: reason=")
+                            .append(e.getReason())
+                            .append(" status=").append(e.getStatus())
+                            .append(" ageS=").append((System
+                                    .currentTimeMillis()
+                                    - e.getTimestamp()) / 1000)
+                            .append(" pssKb=").append(e.getPss())
+                            .append(" rssKb=").append(e.getRss())
+                            .append(" desc=").append(e.getDescription())
+                            .append("\n");
+                }
+            }
+        } catch (Exception e) {
+            sb.append(ts).append(" I/Exit: unavailable ")
+                    .append(e.getClass().getSimpleName()).append("\n");
+        }
+        String crash = prefs(ctx).getString("lastCrash", "");
+        if (crash != null && !crash.isEmpty()) {
+            sb.append(ts).append(" E/Crash: lastCrash=").append(crash)
+                    .append("\n");
+        }
+        return sb.toString();
+    }
+
+
+    // ---------- code115 GPU probe (Stage 1, read-only) ----------
+    // GPU stuck at 124.8 MHz under 99% busy with a verified 348 cap:
+    // distinguish second ceiling (devfreq/max_freq) vs pwrlevel clamp
+    // vs stuck governor. NO new GPU writes anywhere in this probe.
+    private static String probeVal(String path) {
+        ReadResult r = readFile(path);
+        return r.ok() && !r.value.isEmpty() ? r.value : "unreadable";
+    }
+
+    // ---------- code116/117 pwrlevel unstick (test) ----------
+    // code117: code116 writes were permission denied (log 181011,
+    // 4 triggers, mode_after=444, still 8/8 clk 124.8, Balanced cap
+    // 550, temp 49-52C). pwrlevel nodes are 0444 like the CPU cap
+    // nodes, so use the same proven mechanism: chmod 644, write,
+    // chmod 444 protect, 444 restored even on failure.
+    // Evidence 2026-12-31 log 180231: Stock cap 680, clk 124.8,
+    // min_pwrlevel=8 max_pwrlevel=8 default=7, governor
+    // msm-adreno-tz, busy 29%, temp 65C. KGSL pwrlevels are inverted:
+    // level 0 = fastest step (680), higher = slower, lowest level
+    // (steps-1 = 8 on Portal) = idle 124.8. Both pinned at 8 forces
+    // the idle level regardless of max_gpuclk cap or load, and Stock
+    // restore did not clear it (restart did). ColdTune never wrote
+    // pwrlevel before code116; AYN thermal/GMU is the suspected setter.
+    // Unstick ONLY that exact pinned-idle state, Portal only, only
+    // below 75C so a real thermal clamp is never fought. Never write
+    // any other pwrlevel values. OP3 unchanged (unprobed levels).
+    // code118 research correction: KGSL kernel _adjust_pwrlevel
+    // bounds the allowed range as [max_pwrlevel, min_pwrlevel]
+    // (max = fastest bound, min = slowest bound; level 0 fastest),
+    // so the normal full range is max=0/min=8. code116/117 wrote
+    // the crossed range min=0/max=8 and the kernel ignored it:
+    // log 181455 shows chmod writes rc=0 yet readback stays
+    // min=8/max=8, clk 124.8, cap 680, busy 94%, temp ~51C.
+    // code119 writes ONLY max_pwrlevel=0, keeping min=lowest,
+    // and drops the code118 devfreq kick. devfreq/probe diagnostics
+    // in the Save log stay read-only.
+    private static final AtomicBoolean PWRLEVEL_UNSTICKING =
+            new AtomicBoolean(false);
+    private static volatile long lastPwrlevelUnstickMs;
+    private static volatile int pwrlevelUnstickCount;
+    private static final long PWRLEVEL_COOLDOWN_MS = 60_000;
+    private static final double PWRLEVEL_THERMAL_GATE_C = 75.0;
+
+    private static Integer probeInt(String path) {
+        String v = probeVal(path);
+        try { return Integer.valueOf(v.trim()); }
+        catch (Exception e) { return null; }
+    }
+
+    /** Sync unstick; call off main thread. force=true on apply/restore
+     *  (every apply may unstick, count logged); panel/resume/boot
+     *  triggers use the 60 s cooldown. Returns true if verified
+     *  max=0/min=lowest after the write. */
+    public static boolean unstickPwrlevelIfPinned(Context ctx,
+            String reason, boolean force, LogSink sink) {
+        if (ctx == null || isOp3() || !tuningSupported()) return false;
+        Integer min = probeInt(KGSL_DIR + "/min_pwrlevel");
+        Integer max = probeInt(KGSL_DIR + "/max_pwrlevel");
+        if (min == null || max == null) return false;
+        String avail = probeVal(KGSL_DIR + "/gpu_available_frequencies");
+        int steps = "unreadable".equals(avail) ? 0
+                : avail.trim().split("\\s+").length;
+        int lowest = steps - 1;
+        if (lowest < 1 || min != lowest || max != lowest) return false;
+        double temp = Thermal.cpuCelsius(ctx);
+        if (temp < 0 || temp >= PWRLEVEL_THERMAL_GATE_C) {
+            if (sink != null) sink.log("Pwrlevel unstick skipped ("
+                    + reason + "): pinned min=" + min + " max=" + max
+                    + " lowest=" + lowest + " tempC="
+                    + (temp < 0 ? "unreadable" : temp)
+                    + " thermal gate <" + PWRLEVEL_THERMAL_GATE_C
+                    + "C not proven; not fighting a possible thermal"
+                    + " clamp.");
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        if (!force && now - lastPwrlevelUnstickMs
+                < PWRLEVEL_COOLDOWN_MS) {
+            if (sink != null) sink.log("Pwrlevel unstick suppressed ("
+                    + reason + "): pinned min=" + min + " max=" + max
+                    + " but last attempt "
+                    + (now - lastPwrlevelUnstickMs)
+                    + " ms ago; cooldown " + PWRLEVEL_COOLDOWN_MS
+                    + " ms, count=" + pwrlevelUnstickCount + ".");
+            return false;
+        }
+        if (!PWRLEVEL_UNSTICKING.compareAndSet(false, true))
+            return false;
+        try {
+            lastPwrlevelUnstickMs = now;
+            int count = ++pwrlevelUnstickCount;
+            File dir = filesDir(ctx);
+            if (dir == null) {
+                if (sink != null) sink.log("Pwrlevel unstick failed ("
+                        + reason + "): no files folder. count=" + count);
+                return false;
+            }
+            // code117: same chmod mechanism as CPU caps. No set -e,
+            // so the final chmod 444 runs even if chmod/write fails.
+            String script = scriptHeader(dir.getAbsolutePath())
+                    + "write_pwrlevel() {\n"
+                    + "  before=$(mode_of \"$1\")\n"
+                    + "  : > \"$ERR\"; chmod 644 \"$1\" 2>\"$ERR\"; crc=$?; cerr=; [ $crc -ne 0 ] && cerr=$(cat \"$ERR\")\n"
+                    + "  : > \"$ERR\"; echo \"$2\" 2>\"$ERR\" > \"$1\"; wrc=$?; werr=; [ $wrc -ne 0 ] && werr=$(cat \"$ERR\")\n"
+                    + "  rb=$(cat \"$1\" 2>/dev/null)\n"
+                    + "  : > \"$ERR\"; chmod 444 \"$1\" 2>\"$ERR\"; prc=$?; perr=; [ $prc -ne 0 ] && perr=$(cat \"$ERR\")\n"
+                    + "  after=$(mode_of \"$1\")\n"
+                    + "  log \"WRITE $3 node=$1 requested=$2 mode_before=$before chmod_writable=0644 chmod_rc=$crc chmod_stderr=[$cerr] write_rc=$wrc write_stderr=[$werr] readback=$rb chmod_final=0444 chmod_final_rc=$prc chmod_final_stderr=[$perr] mode_after=$after\"\n"
+                    + "}\n"
+                    + "log \"PWRLEVEL unstick start reason=" + reason
+                    + " before min=" + min + " max=" + max
+                    + " lowest=" + lowest + " count=" + count + "\"\n"
+                    + "write_pwrlevel " + KGSL_DIR + "/max_pwrlevel 0"
+                    + " pwrlevel-max\n"
+                    + "log \"PWRLEVEL unstick done\"\n";
+            boolean wrote = writeTextFile(
+                    new File(dir, "pwrlevel.sh"), script, sink);
+            boolean transact = wrote && transactPServer(
+                    "sh " + dir.getAbsolutePath() + "/pwrlevel.sh", sink);
+            Integer afterMin = null, afterMax = null;
+            long deadline = System.currentTimeMillis() + 1500;
+            while (System.currentTimeMillis() < deadline) {
+                afterMin = probeInt(KGSL_DIR + "/min_pwrlevel");
+                afterMax = probeInt(KGSL_DIR + "/max_pwrlevel");
+                if (afterMin != null && afterMin == lowest
+                        && afterMax != null && afterMax == 0) break;
+                sleepQuiet(50);
+            }
+            boolean ok = afterMin != null && afterMin == lowest
+                    && afterMax != null && afterMax == 0;
+            boolean ignored = afterMin != null && afterMin == lowest
+                    && afterMax != null && afterMax == lowest;
+            if (sink != null) sink.log("Pwrlevel unstick (" + reason
+                    + ") count=" + count + " before min=" + min
+                    + " max=" + max + " lowest=" + lowest
+                    + " tempC=" + temp + " wrote=" + wrote
+                    + " transact=" + transact
+                    + " after min=" + afterMin + " max=" + afterMax
+                    + " clk=" + probeVal(KGSL_DIR + "/gpuclk")
+                    + " verified=" + ok
+                    + " pwrlevelWriteIgnored=" + ignored + ".");
+            return ok;
+        } finally {
+            PWRLEVEL_UNSTICKING.set(false);
+        }
+    }
+
+
+    /** Async trigger for panel open / app resume / boot desired.
+     *  Skips while an apply runs (apply/restore unstick themselves). */
+    public static void unstickPwrlevelAsync(Context ctx, String reason) {
+        if (ctx == null || isOp3()) return;
+        final Context app = ctx.getApplicationContext();
+        Thread th = new Thread(() -> {
+            if (APPLY_IN_PROGRESS.get()) return;
+            LogSink sink = line -> {
+                String all = loadActionLog(app);
+                saveActionLog(app, (all == null ? "" : all)
+                        + line + "\n");
+            };
+            unstickPwrlevelIfPinned(app, reason, false, sink);
+        }, "coldtune-pwrlevel-unstick");
+        th.setDaemon(true);
+        th.start();
+    }
+
+    private static final String[][] GPU_PROBE_NODES = {
+        {"gpuclk", KGSL_DIR + "/gpuclk"},
+        {"max_gpuclk", KGSL_DIR + "/max_gpuclk"},
+        {"devfreq_cur_freq", KGSL_DIR + "/devfreq/cur_freq"},
+        {"devfreq_min_freq", KGSL_DIR + "/devfreq/min_freq"},
+        {"devfreq_max_freq", KGSL_DIR + "/devfreq/max_freq"},
+        {"devfreq_governor", KGSL_DIR + "/devfreq/governor"},
+        {"devfreq_available_governors", KGSL_DIR + "/devfreq/available_governors"},
+        {"min_pwrlevel", KGSL_DIR + "/min_pwrlevel"},
+        {"max_pwrlevel", KGSL_DIR + "/max_pwrlevel"},
+        {"default_pwrlevel", KGSL_DIR + "/default_pwrlevel"},
+        {"thermal_pwrlevel", KGSL_DIR + "/thermal_pwrlevel"},
+        {"num_pwrlevels", KGSL_DIR + "/num_pwrlevels"},
+        {"gpu_busy_percentage", KGSL_DIR + "/gpu_busy_percentage"},
+    };
+
+    private static String gpuProbeSection(Context ctx, String ts,
+            Detection d, State s, Thermal.Reading tr, long gpuCap) {
+        java.util.LinkedHashMap<String, String> vals =
+                new java.util.LinkedHashMap<>();
+        java.util.LinkedHashMap<String, String> src =
+                new java.util.LinkedHashMap<>();
+        boolean missing = false;
+        for (String[] n : GPU_PROBE_NODES) {
+            String v = probeVal(n[1]);
+            vals.put(n[0], v);
+            src.put(n[0], "unreadable".equals(v) ? "unreadable" : "direct");
+            if ("unreadable".equals(v)) missing = true;
+        }
+        // code118 diagnostics: always ask PServer for ls -l + cat
+        // (value/rc/stderr) on the devfreq/pwrlevel nodes, because
+        // devfreq min/max were unreadable direct and via cat with
+        // no reason recorded. Read-only; values only fill gaps.
+        java.util.LinkedHashMap<String, String> diag =
+                new java.util.LinkedHashMap<>();
+        if (ctx != null && pServerAlive()) {
+            try {
+                File dir = filesDir(ctx);
+                if (dir != null) {
+                    String token = Long.toString(System.nanoTime());
+                    StringBuilder sh = new StringBuilder("#!/system/bin/sh\n");
+                    sh.append("OUT='").append(dir.getAbsolutePath())
+                      .append("/gpu-probe.txt'\n");
+                    sh.append("TMP='").append(dir.getAbsolutePath())
+                      .append("/gpu-probe.tmp'\n{\n");
+                    sh.append("echo token=").append(token).append('\n');
+                    for (String[] n : GPU_PROBE_NODES) {
+                        sh.append("echo ls_").append(n[0])
+                          .append("=$(ls -l ").append(n[1])
+                          .append(" 2>&1)\n");
+                        sh.append("v=$(cat ").append(n[1])
+                          .append(" 2>'").append(dir.getAbsolutePath())
+                          .append("/gpu-probe.err'); rc=$?; echo ")
+                          .append(n[0]).append("=$v; echo pserver_")
+                          .append(n[0]).append("=$v; echo pserver_")
+                          .append(n[0]).append("_rc=$rc; echo pserver_")
+                          .append(n[0]).append("_err=$(cat '")
+                          .append(dir.getAbsolutePath())
+                          .append("/gpu-probe.err' 2>/dev/null)\n");
+                    }
+                    sh.append("} > \"$TMP\" 2>/dev/null\nmv \"$TMP\" \"$OUT\"\n");
+                    if (writeTextFile(new File(dir, "gpu-probe.sh"),
+                            sh.toString(), null)
+                            && transactPServer("sh " + dir.getAbsolutePath()
+                                    + "/gpu-probe.sh", null)) {
+                        File out = new File(dir, "gpu-probe.txt");
+                        long deadline = System.currentTimeMillis() + 1200;
+                        while (System.currentTimeMillis() < deadline) {
+                            String content = readFile(out.getAbsolutePath()).value;
+                            if (content != null
+                                    && content.contains("token=" + token)) {
+                                for (String line : content.split("\n")) {
+                                    int eq = line.indexOf('=');
+                                    if (eq <= 0) continue;
+                                    String k = line.substring(0, eq).trim();
+                                    String v = line.substring(eq + 1).trim();
+                                    if (k.startsWith("ls_")
+                                            || k.startsWith("pserver_")) {
+                                        diag.put(k, v);
+                                    } else if (vals.containsKey(k)
+                                            && "unreadable".equals(
+                                                    vals.get(k))
+                                            && !v.isEmpty()) {
+                                        vals.put(k, v);
+                                        src.put(k, "pserver");
+                                    }
+                                }
+                                break;
+                            }
+                            sleepQuiet(25);
+                        }
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(LogFmt.section("GPU"));
+        sb.append(ts).append(" I/Gpu: probe=stage1-readonly")
+          .append(" mode=").append(d.mode >= 0
+                ? modeNameForIndex(d.mode) : "unknown")
+          .append(" persisted=").append(s.activeModeId.isEmpty()
+                ? "none" : modeDisplayName(s.activeModeId))
+          .append(" cap=").append(gpuCap)
+          .append(" temp=").append(tr == null ? "none"
+                : tr.label + ":" + tr.text())
+          .append('\n');
+        for (String[] n : GPU_PROBE_NODES) {
+            sb.append(ts).append(" I/Gpu: ").append(n[0]).append('=')
+              .append(vals.get(n[0]))
+              .append(" src=").append(src.get(n[0])).append('\n');
+        }
+        for (String[] n : GPU_PROBE_NODES) {
+            if (!diag.containsKey("ls_" + n[0])) continue;
+            sb.append(ts).append(" I/Gpu: diag_").append(n[0])
+              .append(" ls=[").append(diag.get("ls_" + n[0]))
+              .append("] pserverCat=[")
+              .append(diag.getOrDefault("pserver_" + n[0], ""))
+              .append("] catRc=")
+              .append(diag.getOrDefault("pserver_" + n[0] + "_rc", "?"))
+              .append(" catStderr=[")
+              .append(diag.getOrDefault("pserver_" + n[0] + "_err", ""))
+              .append(']')
+              .append('\n');
+        }
+        return sb.toString();
+    }
+
     public static String buildReport(Context ctx, String actionLog) {
         // Proper log format (Kenjiro, 2026-12-28): every line is
         // "yyyy-MM-dd HH:mm:ss.SSS L/Tag: key=value ...", grouped
@@ -2041,7 +2766,7 @@ public final class TuneEngine {
                 .append('\n');
         sb.append(ts).append(" I/Process: ").append(ownProcessLine(ctx)).append('\n');
         sb.append(ts).append(" I/Mode: detected=").append(d.kind)
-                .append(d.mode >= 0 ? " mode=" + MODE_NAMES[d.mode] : "")
+                .append(d.mode >= 0 ? " mode=" + modeNameForIndex(d.mode) : "")
                 .append(d.detail.isEmpty() ? "" : " detail=" + d.detail)
                 .append(" persisted=")
                 .append(s.activeModeId.isEmpty() ? "none" : modeDisplayName(s.activeModeId))
@@ -2090,6 +2815,19 @@ public final class TuneEngine {
                         : readFile(KGSL_DIR + "/gpu_available_frequencies").display())
                 .append('\n');
 
+        sb.append(gpuProbeSection(ctx, ts, d, s, tr, vals[3][1]));
+        sb.append(LogFmt.section("CUSTOM"));
+        sb.append(ts).append(" I/Custom: ").append(customSummary(ctx))
+                .append(" active=").append(CUSTOM_ID.equals(s.activeModeId))
+                .append('\n');
+        sb.append(LogFmt.section("LED_FAN"));
+        sb.append(ts).append(" I/Led: ").append(LedRestore.summary(ctx))
+                .append('\n');
+        sb.append(ts).append(" I/FanRestore: ")
+                .append(FanRestore.summary(ctx)).append('\n');
+        sb.append(LogFmt.section("HUD"));
+        sb.append(ts).append(" I/Hud: ")
+                .append(FpsHudService.hudSummary(ctx)).append('\n');
         sb.append(LogFmt.section("BATTERY"));
         try {
             Intent batt = ctx.registerReceiver(null,
@@ -2121,6 +2859,7 @@ public final class TuneEngine {
         } else {
             sb.append(LogFmt.normalize(logText, "ColdTune"));
         }
+        sb.append(exitReasonsSection(ctx, ts));
         sb.append(QuickPanel.reportSection(ctx));
         sb.append(RevivalWatchdog.reportSection(ctx));
         sb.append(MemoryShield.reportSection(ctx));

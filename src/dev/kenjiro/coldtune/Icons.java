@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.View;
+import android.view.animation.DecelerateInterpolator;
 import android.view.animation.LinearInterpolator;
 
 /**
@@ -52,9 +53,10 @@ final class Icons {
     static final int DOWNLOAD = 29; // built-in updater
     static final int STICKS = 30;   // L3+R3 panel trigger
     static final int FLOATING = 31; // floating panel button
+    static final int SLIDERS = 32;  // Custom tune
 
     /** Mode index -> icon type. */
-    static final int[] MODE_ICON_TYPES = {SNOW, SCALES, BOLT, CHIP, TARGET};
+    static final int[] MODE_ICON_TYPES = {SNOW, SCALES, BOLT, CHIP, TARGET, SLIDERS};
 
     private Icons() { }
 
@@ -488,6 +490,20 @@ final class Icons {
                 canvas.drawCircle(cx + 0.48f * u, cy + 0.18f * u, u * 0.10f, p);
                 break;
             }
+            case SLIDERS: {
+                // Three tune sliders with knobs at different spots.
+                float[] ys = {-0.55f, 0f, 0.55f};
+                float[] kx = {-0.25f, 0.35f, -0.45f};
+                for (int i = 0; i < 3; i++) {
+                    canvas.drawLine(cx - 0.85f * u, cy + ys[i] * u,
+                            cx + 0.85f * u, cy + ys[i] * u, p);
+                    p.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(cx + kx[i] * u, cy + ys[i] * u,
+                            u * 0.17f, p);
+                    p.setStyle(Paint.Style.STROKE);
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -504,6 +520,14 @@ final class Icons {
         private int type;
         private int color;
         private ValueAnimator spinAnim;
+        private long spinDurationMs = 2400;
+        // Animations2 (code97): toggle morph fill 0..1 and
+        // apply-check draw progress 0..1.
+        private float morph;
+        private float morphTarget = -1f;
+        private ValueAnimator morphAnim;
+        private float checkProgress = 1f;
+        private ValueAnimator checkAnim;
 
         IconView(Context context, int type, int color) {
             super(context);
@@ -524,12 +548,65 @@ final class Icons {
             invalidate();
         }
 
+        /** Toggle morph: icon fills in as its pill slides. */
+        void setMorph(boolean on, boolean animate) {
+            float target = on ? 1f : 0f;
+            if (animate && morphTarget == target
+                    && morphAnim != null && morphAnim.isRunning()) return;
+            morphTarget = target;
+            if (morphAnim != null) { morphAnim.cancel(); morphAnim = null; }
+            if (!animate || morph == target) {
+                morph = target; invalidate(); return;
+            }
+            final float from = morph;
+            morphAnim = ValueAnimator.ofFloat(0f, 1f);
+            morphAnim.setDuration(380);
+            morphAnim.setInterpolator(new DecelerateInterpolator());
+            morphAnim.addUpdateListener(a -> {
+                morph = from + (target - from) * (float) a.getAnimatedValue();
+                invalidate();
+            });
+            morphAnim.start();
+        }
+
+        /** Check draws itself stroke by stroke (verified apply). */
+        void setCheckDraw(boolean animate) {
+            if (checkAnim != null) { checkAnim.cancel(); checkAnim = null; }
+            if (!animate) { checkProgress = 1f; invalidate(); return; }
+            checkProgress = 0f; invalidate();
+            checkAnim = ValueAnimator.ofFloat(0f, 1f);
+            checkAnim.setDuration(520);
+            checkAnim.setInterpolator(new DecelerateInterpolator());
+            checkAnim.addUpdateListener(a -> {
+                checkProgress = (float) a.getAnimatedValue();
+                invalidate();
+            });
+            checkAnim.start();
+        }
+
+        /** Fan spin at a speed; caller stops it on submenu exit. */
+        void setSpinning(boolean spinning, long durationMs) {
+            if (spinning && spinAnim != null && spinAnim.isRunning()
+                    && spinDurationMs == durationMs) return;
+            spinDurationMs = durationMs;
+            if (spinning && spinAnim != null && spinAnim.isRunning()) {
+                // Speed changed mid-spin (code98): the old code fell
+                // through to setSpinning(true), which returns early
+                // while running, so the new speed never took effect
+                // until the submenu was left and re-entered. Restart
+                // from the current rotation at the new duration.
+                spinAnim.cancel();
+                spinAnim = null;
+            }
+            setSpinning(spinning);
+        }
+
         /** Slow fan spin, only while its submenu is open. */
         void setSpinning(boolean spinning) {
             if (spinning) {
                 if (spinAnim != null && spinAnim.isRunning()) return;
                 spinAnim = ValueAnimator.ofFloat(getRotation(), getRotation() + 360f);
-                spinAnim.setDuration(2400);
+                spinAnim.setDuration(spinDurationMs);
                 spinAnim.setInterpolator(new LinearInterpolator());
                 spinAnim.setRepeatCount(ValueAnimator.INFINITE);
                 spinAnim.addUpdateListener(a -> setRotation((float) a.getAnimatedValue()));
@@ -542,6 +619,8 @@ final class Icons {
 
         @Override protected void onDetachedFromWindow() {
             if (spinAnim != null) spinAnim.cancel();
+            if (morphAnim != null) morphAnim.cancel();
+            if (checkAnim != null) checkAnim.cancel();
             super.onDetachedFromWindow();
         }
 
@@ -549,8 +628,67 @@ final class Icons {
             float size = Math.min(getWidth(), getHeight()) * 0.92f;
             if (size <= 0) return;
             float density = getResources().getDisplayMetrics().density;
-            Icons.draw(canvas, type, getWidth() / 2f, getHeight() / 2f,
-                    size, color, density);
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            if (morph > 0.01f) {
+                // Filled glow disc + filled silhouette under the
+                // line icon: shield/eye/cache read ON at a glance,
+                // text pill still carries the state too.
+                Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+                fill.setStyle(Paint.Style.FILL);
+                fill.setColor(Color.argb(Math.round(64 * morph),
+                        Color.red(color), Color.green(color), Color.blue(color)));
+                canvas.drawCircle(cx, cy, size * 0.50f, fill);
+                fill.setColor(Color.argb(Math.round(150 * morph),
+                        Color.red(color), Color.green(color), Color.blue(color)));
+                float u = size / 2f;
+                Path sil = new Path();
+                if (type == SHIELD) {
+                    sil.moveTo(cx, cy - 0.92f * u);
+                    sil.lineTo(cx + 0.72f * u, cy - 0.58f * u);
+                    sil.lineTo(cx + 0.72f * u, cy + 0.08f * u);
+                    sil.quadTo(cx + 0.72f * u, cy + 0.66f * u, cx, cy + 0.94f * u);
+                    sil.quadTo(cx - 0.72f * u, cy + 0.66f * u,
+                            cx - 0.72f * u, cy + 0.08f * u);
+                    sil.lineTo(cx - 0.72f * u, cy - 0.58f * u);
+                    sil.close();
+                    canvas.drawPath(sil, fill);
+                } else if (type == HUD || type == MEMORY || type == PANEL) {
+                    RectF card = new RectF(cx - 0.88f * u, cy - 0.60f * u,
+                            cx + 0.88f * u, cy + 0.60f * u);
+                    canvas.drawRoundRect(card, u * 0.22f, u * 0.22f, fill);
+                } else if (type == LED || type == FLOATING || type == STICKS) {
+                    canvas.drawCircle(cx, cy, u * 0.62f, fill);
+                }
+            }
+            if (type == CHECK && checkProgress < 1f) {
+                // Partial polyline: short arm, then long arm.
+                float u = size / 2f;
+                float ax = cx - 0.72f * u, ay = cy + 0.02f * u;
+                float bx = cx - 0.22f * u, by = cy + 0.52f * u;
+                float ex = cx + 0.74f * u, ey = cy - 0.52f * u;
+                float l1 = (float) Math.hypot(bx - ax, by - ay);
+                float l2 = (float) Math.hypot(ex - bx, ey - by);
+                float done = checkProgress * (l1 + l2);
+                Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                p.setColor(color);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeCap(Paint.Cap.ROUND);
+                p.setStrokeJoin(Paint.Join.ROUND);
+                p.setStrokeWidth(Math.max(2.2f * density, size * 0.11f));
+                Path path = new Path();
+                path.moveTo(ax, ay);
+                if (done <= l1) {
+                    float t = l1 > 0 ? done / l1 : 0f;
+                    path.lineTo(ax + (bx - ax) * t, ay + (by - ay) * t);
+                } else {
+                    path.lineTo(bx, by);
+                    float t = l2 > 0 ? (done - l1) / l2 : 0f;
+                    path.lineTo(bx + (ex - bx) * t, by + (ey - by) * t);
+                }
+                canvas.drawPath(path, p);
+                return;
+            }
+            Icons.draw(canvas, type, cx, cy, size, color, density);
         }
     }
 
@@ -566,6 +704,11 @@ final class Icons {
         private int muted;
         private float pulse = 1f;
         private ValueAnimator pulseAnim;
+        // Animations2 (code97): step wave + brief arrow cue.
+        private float waveFrom = -1f;
+        private float waveTo = -1f;
+        private float waveT = 1f;
+        private ValueAnimator waveAnim;
 
         StepDotsView(Context context, int accent, int accent2, int muted) {
             super(context);
@@ -584,6 +727,29 @@ final class Icons {
             invalidate();
         }
 
+        /** Dots light in a wave from old step to new, arrow cue. */
+        void wave(int fromStep, int toStep, boolean animate) {
+            step = Math.max(0, Math.min(7, toStep));
+            if (waveAnim != null) { waveAnim.cancel(); waveAnim = null; }
+            if (!animate || fromStep < 0 || fromStep == toStep) {
+                waveFrom = waveTo = step; waveT = 1f;
+                if (animate) pulse(); else invalidate();
+                return;
+            }
+            waveFrom = Math.max(0, Math.min(7, fromStep));
+            waveTo = step;
+            waveT = 0f;
+            int dist = Math.abs(toStep - fromStep);
+            waveAnim = ValueAnimator.ofFloat(0f, 1f);
+            waveAnim.setDuration(260 + 80L * dist);
+            waveAnim.setInterpolator(new DecelerateInterpolator());
+            waveAnim.addUpdateListener(a -> {
+                waveT = (float) a.getAnimatedValue();
+                invalidate();
+            });
+            waveAnim.start();
+        }
+
         void pulse() {
             if (pulseAnim != null) pulseAnim.cancel();
             pulseAnim = ValueAnimator.ofFloat(1.9f, 1f);
@@ -597,6 +763,7 @@ final class Icons {
 
         @Override protected void onDetachedFromWindow() {
             if (pulseAnim != null) pulseAnim.cancel();
+            if (waveAnim != null) waveAnim.cancel();
             super.onDetachedFromWindow();
         }
 
@@ -611,15 +778,22 @@ final class Icons {
             paint.setColor(Color.argb(70, Color.red(muted), Color.green(muted), Color.blue(muted)));
             canvas.drawLine(slot * 0.5f, cy, getWidth() - slot * 0.5f, cy, paint);
             paint.setStyle(Paint.Style.FILL);
+            // Wave: effective step sweeps from old to new so dots
+            // light one after another in the change direction.
+            float effStep = waveT >= 1f || waveFrom < 0 ? step
+                    : waveFrom + (waveTo - waveFrom) * waveT;
+            int effCurrent = Math.round(effStep);
             for (int i = 0; i < 8; i++) {
                 float cx = slot * (i + 0.5f);
-                boolean current = i == step;
-                boolean filled = i < step;
-                float r = getHeight() * (current ? 0.20f * pulse : 0.13f);
+                boolean current = i == effCurrent;
+                boolean filled = i < effStep - 0.5f;
+                float near = Math.max(0f, 1f - Math.abs(i - effStep));
+                float r = getHeight() * (0.13f + 0.07f * near
+                        * (waveT < 1f ? 1f : pulse));
                 paint.setColor(current ? accent : filled ? accent2
                         : Color.argb(110, Color.red(muted), Color.green(muted), Color.blue(muted)));
                 canvas.drawCircle(cx, cy, r, paint);
-                if (current) {
+                if (i == step) {
                     Path marker = new Path();
                     float mw = getHeight() * 0.16f;
                     float my = cy - getHeight() * 0.34f;
@@ -631,6 +805,178 @@ final class Icons {
                     canvas.drawPath(marker, paint);
                 }
             }
+            // Brief arrow cue while the wave runs: up = more
+            // power, down = colder. Gone when the wave settles.
+            if (waveT < 1f && waveTo != waveFrom) {
+                float alpha = (float) Math.sin(waveT * Math.PI);
+                float cx = slot * (step + 0.5f);
+                float mw = getHeight() * 0.20f;
+                boolean up = waveTo > waveFrom;
+                float baseY = up ? getHeight() * 0.16f
+                        : getHeight() * 0.94f;
+                Path arrow = new Path();
+                if (up) {
+                    arrow.moveTo(cx - mw, baseY + mw);
+                    arrow.lineTo(cx + mw, baseY + mw);
+                    arrow.lineTo(cx, baseY - mw * 0.4f);
+                } else {
+                    arrow.moveTo(cx - mw, baseY - mw);
+                    arrow.lineTo(cx + mw, baseY - mw);
+                    arrow.lineTo(cx, baseY + mw * 0.4f);
+                }
+                arrow.close();
+                paint.setColor(Color.argb(Math.round(230 * alpha),
+                        Color.red(accent), Color.green(accent),
+                        Color.blue(accent)));
+                canvas.drawPath(arrow, paint);
+            }
+        }
+    }
+
+    /**
+     * Hero temperature arc (code97): thin arc fills with heat and
+     * shifts accent -> amber -> red. Display only; the scale is a
+     * reading aid, never a safety limit ColdTune enforces. Updates
+     * only on the existing stats tick, no idle animation.
+     */
+    static final class TempArcView extends View {
+        private float shownTemp = -1f;
+        private int accent;
+        private int muted;
+        private int textColor = Color.WHITE;
+        private String label = "CPU °C";
+        private ValueAnimator anim;
+
+        TempArcView(Context context, int accent, int muted) {
+            super(context);
+            this.accent = accent;
+            this.muted = muted;
+            setFocusable(false);
+            setClickable(false);
+            setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        /** Number + tiny label drawn inside the arc (code98), so
+         *  the arc reads as temperature without a separate number. */
+        void setArcText(int textColor, String label) {
+            this.textColor = textColor;
+            this.label = label;
+            setContentDescription(label + " temperature"
+                    + (shownTemp >= 0
+                    ? " " + Math.round(shownTemp) + " degrees" : ""));
+            invalidate();
+        }
+
+        void setTemp(double celsius, boolean animate,
+                     int accent, int muted) {
+            this.accent = accent;
+            this.muted = muted;
+            if (anim != null) { anim.cancel(); anim = null; }
+            if (celsius < 0) { shownTemp = -1f; invalidate(); return; }
+            float target = (float) celsius;
+            if (!animate || shownTemp < 0
+                    || Math.abs(target - shownTemp) < 0.5f) {
+                shownTemp = target; invalidate(); return;
+            }
+            final float from = shownTemp;
+            anim = ValueAnimator.ofFloat(0f, 1f);
+            anim.setDuration(700);
+            anim.setInterpolator(new DecelerateInterpolator());
+            anim.addUpdateListener(a -> {
+                shownTemp = from + (target - from)
+                        * (float) a.getAnimatedValue();
+                invalidate();
+            });
+            anim.start();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            if (anim != null) anim.cancel();
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            float size = Math.min(getWidth(), getHeight());
+            if (size <= 0) return;
+            float cx = getWidth() / 2f, cy = getHeight() / 2f;
+            float density = getResources().getDisplayMetrics().density;
+            float r = size / 2f - Math.max(2f * density, size * 0.06f);
+            RectF arc = new RectF(cx - r, cy - r, cx + r, cy + r);
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeCap(Paint.Cap.ROUND);
+            p.setStrokeWidth(Math.max(2.4f * density, size * 0.085f));
+            p.setColor(Color.argb(70, Color.red(muted),
+                    Color.green(muted), Color.blue(muted)));
+            canvas.drawArc(arc, 135f, 270f, false, p);
+            float frac = shownTemp < 0 ? 0f : Math.max(0f, Math.min(1f,
+                    (shownTemp - 25f) / 65f));
+            int amber = Color.rgb(255, 180, 84);
+            int red = Color.rgb(255, 79, 79);
+            int col = shownTemp <= 45f ? accent
+                    : shownTemp <= 65f
+                    ? Theme.blend(accent, amber, (shownTemp - 45f) / 20f)
+                    : Theme.blend(amber, red,
+                            Math.min(1f, (shownTemp - 65f) / 20f));
+            p.setColor(col);
+            canvas.drawArc(arc, 135f, 270f * frac, false, p);
+            // Number inside the arc (code98): "42°" centered, tiny
+            // CPU/BATTERY label under it. shownTemp animates, so the
+            // number ticks with the arc fill.
+            Paint t = new Paint(Paint.ANTI_ALIAS_FLAG);
+            t.setTextAlign(Paint.Align.CENTER);
+            t.setFakeBoldText(true);
+            t.setColor(textColor);
+            t.setTextSize(size * 0.34f);
+            String num = shownTemp < 0 ? "—°"
+                    : Math.round(shownTemp) + "°";
+            Paint.FontMetrics fm = t.getFontMetrics();
+            float baseline = cy - size * 0.02f
+                    - (fm.ascent + fm.descent) / 2f;
+            canvas.drawText(num, cx, baseline, t);
+            t.setFakeBoldText(false);
+            t.setColor(muted);
+            // "CPU °C" tiny under number (approved mockup); shrink
+            // the longer BATTERY °C so it stays inside the arc.
+            t.setTextSize(size * 0.16f
+                    * Math.min(1f, 6f / Math.max(6, label.length())));
+            canvas.drawText(label, cx, cy + size * 0.30f, t);
+        }
+    }
+
+    /** Circular reveal overlay for theme commit (code97). */
+    static final class RevealView extends View {
+        private float cx, cy, radius;
+        private int fillColor;
+        private int ringColor;
+
+        RevealView(Context context) {
+            super(context);
+            setFocusable(false);
+            setClickable(false);
+            setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        void setReveal(float cx, float cy, float radius,
+                       int fillColor, int ringColor) {
+            this.cx = cx; this.cy = cy; this.radius = radius;
+            this.fillColor = fillColor; this.ringColor = ringColor;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (radius <= 0) return;
+            Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            p.setStyle(Paint.Style.FILL);
+            p.setColor(fillColor);
+            canvas.drawCircle(cx, cy, radius, p);
+            p.setStyle(Paint.Style.STROKE);
+            p.setStrokeWidth(3f * getResources()
+                    .getDisplayMetrics().density);
+            p.setColor(ringColor);
+            canvas.drawCircle(cx, cy, radius, p);
         }
     }
 }

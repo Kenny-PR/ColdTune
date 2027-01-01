@@ -79,7 +79,8 @@ public class MainActivity extends Activity {
     private static final String[] MODE_SUBS = {
             "Quiet and battery-friendly", "The recommended one",
             "For demanding games", "As it came from the factory",
-            "Finds the coldest step for your FPS target"};
+            "Finds the coldest step for your FPS target",
+            "Your own limits · edit in quick panel"};
 
     // Smooth decelerate ease-out, same curve family as the approved mockup.
     private static final PathInterpolator EASE = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
@@ -99,10 +100,24 @@ public class MainActivity extends Activity {
     private TextView activeLine;
     private TextView statusLine;
     private final TextView[] chips = new TextView[3];
-    private final LinearLayout[] modeRows = new LinearLayout[5];
-    private final Icons.IconView[] checkViews = new Icons.IconView[5];
-    private final Icons.IconView[] modeIconViews = new Icons.IconView[5];
+    private final LinearLayout[] modeRows = new LinearLayout[6];
+    // Animations2 (code97): main mode pill glide, temp arc,
+    // toggle icon morphs, theme circular reveal.
+    private FrameLayout mainModeStack;
+    private LinearLayout mainModeCol;
+    private View mainModePill;
+    private ValueAnimator mainPillAnim;
+    private int prevPillMode = -2;
+    private Icons.TempArcView mainTempArc;
+    private float displayedTempMain = -1f;
+    private ValueAnimator tempTickMainAnim;
+    private boolean themeCommitting;
+    private final java.util.Map<TextView, Icons.IconView> toggleIcons =
+            new java.util.IdentityHashMap<>();
+    private final Icons.IconView[] checkViews = new Icons.IconView[6];
+    private final Icons.IconView[] modeIconViews = new Icons.IconView[6];
     private TextView autoSubView;
+    private TextView customSubView;
     private TextView autoTargetValue;
     private ShineButton applyBtn;
     private LinearLayout settingsSheet;  // gear settings panel
@@ -128,6 +143,12 @@ public class MainActivity extends Activity {
     private GaugeView aboutGauge;
     private Button aboutCloseBtn;
     private final LinearLayout[] themeCards = new LinearLayout[5];
+    // Animations test (code88): live mini-panel theme preview.
+    private LinearLayout themePreview;
+    private TextView themePreviewTitle;
+    private TextView themePreviewMeta;
+    private View themePreviewPill;
+    private LinearLayout themeMatchCard;
     private TextView matchLedToggleValue;
     private View settingsScrim;          // tap outside the sheet to close
     private LinearLayout activeSheet;    // settings panel while open
@@ -199,6 +220,18 @@ public class MainActivity extends Activity {
     private View selectedSheetView;
     private View selectedSetupView;
     private View selectedMainView;
+    // Kenjiro code90: ring is controller-only. Hidden on open and
+    // after touch; stick/D-pad navigation turns it on. A/B and
+    // transitions preserve the current input mode.
+    private boolean controllerRingOn;
+    private boolean ringRestorePendingSheet;
+    private static java.lang.ref.WeakReference<MainActivity> activeInstance;
+
+    /** Panel touch over the app also hides the main ring. */
+    static void noteExternalTouch() {
+        MainActivity a = activeInstance != null ? activeInstance.get() : null;
+        if (a != null) a.handler.post(a::noteTouchInput);
+    }
     private final List<String> inputLog = new ArrayList<>();
     private long lastInputLogMs;
     private String lastInputLogKey = "";
@@ -309,6 +342,61 @@ public class MainActivity extends Activity {
         if (setupVisible) return setupRing;
         if (sheetOpen || sheetAnimating) return sheetRing;
         return focusRing;
+    }
+
+    private void noteTouchInput() {
+        controllerRingOn = false;
+        if (focusRing != null) focusRing.hideForTouch();
+        if (sheetRing != null) sheetRing.hideForTouch();
+        if (setupRing != null) setupRing.hideForTouch();
+    }
+
+    private void noteControllerNavigation() {
+        controllerRingOn = true;
+    }
+
+    /** Show ring on current selection when stick moves but latch/edge
+     *  produces no step (touch had hidden it, navigation is not blind). */
+    private void showRingOnCurrentSelection() {
+        if (setupVisible) {
+            View target = selectedSetupView != null
+                    ? selectedSetupView : setupDefaultFocus();
+            if (target != null) focusSetupControl(target);
+        } else if (sheetOpen || sheetAnimating) {
+            View target = selectedSheetView != null
+                    ? selectedSheetView : sheetDefaultFocus();
+            if (target != null) focusSheetView(target);
+        } else {
+            View target = selectedMainView != null
+                    ? selectedMainView : modeRows[selectedMode];
+            if (target != null && focusRing != null) {
+                selectedMainView = target;
+                Object tag = target.getTag();
+                focusRing.moveTo(target,
+                        tag instanceof Float ? (Float) tag : 14f);
+            }
+        }
+    }
+
+    private void moveMainFocus(int direction) {
+        View current = selectedMainView != null
+                ? selectedMainView : getCurrentFocus();
+        if (current == null || !current.isShown()) {
+            current = modeRows[selectedMode];
+        }
+        View target = current != null ? current.focusSearch(direction) : null;
+        if (target == null || target == current || !target.isShown()
+                || isInSheet(target) || isInSetup(target)) {
+            target = current;
+        }
+        if (target == null) return;
+        selectedMainView = target;
+        target.requestFocus();
+        if (focusRing != null) {
+            Object tag = target.getTag();
+            focusRing.moveTo(target,
+                    tag instanceof Float ? (Float) tag : 14f);
+        }
     }
 
     private void realignActiveRing() {
@@ -434,6 +522,7 @@ public class MainActivity extends Activity {
     private void focusSheetView(View target) {
         if (target == null) return;
         selectedSheetView = target;
+        updateThemePreviewFor(target);
         rememberSettingsSelection(target);
         target.requestFocus(); // best-effort; selection above is truth
         if (sheetRing != null) {
@@ -573,8 +662,11 @@ public class MainActivity extends Activity {
 
     private void collectFocusables(View v, List<View> out) {
         if (v.getVisibility() != View.VISIBLE) return;
-        if (v.isFocusable() && v.isEnabled() && v.getWidth() > 0
-                && v.getHeight() > 0) {
+        // Clickable only: every real sheet control is clickable
+        // (makeFocusable), containers like ScrollView are not and
+        // must never become a blank ring stop.
+        if (v.isFocusable() && v.isClickable() && v.isEnabled()
+                && v.getWidth() > 0 && v.getHeight() > 0) {
             out.add(v);
         }
         if (v instanceof ViewGroup) {
@@ -598,6 +690,7 @@ public class MainActivity extends Activity {
         // stick/D-pad/A target. Return false so click still fires.
         v.setOnTouchListener((view, ev) -> {
             if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN) {
+                noteTouchInput();
                 if (isInSetup(view)) {
                     selectedSetupView = view;
                     view.requestFocus();
@@ -644,6 +737,7 @@ public class MainActivity extends Activity {
                         && sheetFocusChain().contains(view)) {
                     selectedSheetView = view;
                     rememberSettingsSelection(view);
+                    updateThemePreviewFor(view);
                     if (sheetRing != null)
                         sheetRing.moveTo(view, cornerRadiusDp);
                 }
@@ -754,6 +848,7 @@ public class MainActivity extends Activity {
             held = true;
             target = null;
             hasRect = false;
+            animate().cancel();
             setAlpha(0f);
             setVisibility(View.GONE);
             if (moveAnim != null) {
@@ -765,6 +860,31 @@ public class MainActivity extends Activity {
         }
 
         void reset() { hold(); }
+
+        /** Touch hides the ring quickly; selection truth is kept in
+         *  selected*View, so next stick/D-pad move lands correctly. */
+        void hideForTouch() {
+            generation++;
+            final int gen = generation;
+            if (moveAnim != null) {
+                ValueAnimator a = moveAnim;
+                moveAnim = null;
+                a.cancel();
+            }
+            animate().cancel();
+            if (reducedMotion || getVisibility() != View.VISIBLE
+                    || getAlpha() <= 0f) {
+                setAlpha(0f);
+                setVisibility(View.GONE);
+                return;
+            }
+            animate().alpha(0f).setDuration(120).setInterpolator(EASE)
+                    .withEndAction(() -> {
+                        if (gen == generation && !controllerRingOn) {
+                            setVisibility(View.GONE);
+                        }
+                    }).start();
+        }
 
         /** True while this ring's layer is mid-transition. */
         private boolean transitionRunning() {
@@ -778,6 +898,15 @@ public class MainActivity extends Activity {
 
         void moveTo(View view, float cornerRadiusDp) {
             if (view == null || transitionRunning()) return;
+            if (!controllerRingOn
+                    || (this == focusRing && ringRestorePendingSheet)) {
+                target = view;
+                animate().cancel();
+                setAlpha(0f);
+                setVisibility(View.GONE);
+                return;
+            }
+            animate().cancel();
             held = false;
             final int gen = ++generation;
             target = view;
@@ -801,7 +930,9 @@ public class MainActivity extends Activity {
                 float inset = dpf(3f);
                 dest.inset(-inset, -inset);
                 destRadius += inset;
-                if (!hasRect || reducedMotion) {
+                boolean ringWasVisible = getVisibility() == View.VISIBLE
+                        && getAlpha() > 0.95f;
+                if (!hasRect || reducedMotion || !ringWasVisible) {
                     if (moveAnim != null) {
                         ValueAnimator old = moveAnim;
                         moveAnim = null;
@@ -811,8 +942,16 @@ public class MainActivity extends Activity {
                     rect.set(dest);
                     radius = destRadius;
                     hasRect = true;
-                    setAlpha(1f);
                     setVisibility(View.VISIBLE);
+                    if (reducedMotion) {
+                        setAlpha(1f);
+                    } else {
+                        // Turn-on fades in at destination; it never
+                        // glides across from an invisible old target.
+                        setAlpha(0f);
+                        animate().alpha(1f).setDuration(140)
+                                .setInterpolator(EASE).start();
+                    }
                     invalidate();
                     return;
                 }
@@ -854,6 +993,7 @@ public class MainActivity extends Activity {
         }
 
         private void snapTo(View view, int gen) {
+            if (!controllerRingOn) return;
             if (gen != generation || held || transitionRunning()
                     || target != view || !view.isShown()
                     || view.getWidth() <= 0 || view.getHeight() <= 0) return;
@@ -875,6 +1015,7 @@ public class MainActivity extends Activity {
             // during a transition: a main-ring realign while a sheet/
             // setup is open was the bleed in Kenjiro's photo, and a
             // sheet-ring realign mid-morph floats on unscaled bounds.
+            if (!controllerRingOn) return;
             if (this != activeRing() || held || transitionRunning()) return;
             if (target == null || !target.isShown()) return;
             setAlpha(1f);
@@ -994,6 +1135,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        TuneEngine.installCrashCapture(this);
         Theme.load(this);
         if (savedInstanceState != null) {
             selectedMode = savedInstanceState.getInt("selectedMode", selectedMode);
@@ -1073,8 +1215,10 @@ public class MainActivity extends Activity {
         root.addView(settingsSheet, settingsLp);
 
         buildThemeSheet();
+        // Fixed height: 14 top margin + 488 sheet = 502 of the 516dp
+        // canvas, so the Back footer is always pinned on screen.
         FrameLayout.LayoutParams themeLp = new FrameLayout.LayoutParams(dp(470),
-                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+                dp(488), Gravity.TOP | Gravity.START);
         themeLp.topMargin = dp(14);
         themeLp.leftMargin = dp(18);
         themeSheet.setVisibility(View.INVISIBLE);
@@ -1145,13 +1289,19 @@ public class MainActivity extends Activity {
             runEntrance();
             int reopenGroup = uiPrefs.getInt("reopenSettingsGroup", -1);
             if (reopenGroup >= 0) {
-                uiPrefs.edit().remove("reopenSettingsGroup").apply();
+                controllerRingOn = uiPrefs.getBoolean("ringControllerOn", false);
+                ringRestorePendingSheet = controllerRingOn;
+                uiPrefs.edit().remove("reopenSettingsGroup")
+                        .remove("ringControllerOn").apply();
                 handler.postDelayed(() -> {
                     showSettingsPage(reopenGroup, false);
                     openPanel(settingsSheet, gearBtn);
                 }, 350);
             } else if (uiPrefs.getBoolean("reopenThemePicker", false)) {
-                uiPrefs.edit().remove("reopenThemePicker").apply();
+                controllerRingOn = uiPrefs.getBoolean("ringControllerOn", false);
+                ringRestorePendingSheet = controllerRingOn;
+                uiPrefs.edit().remove("reopenThemePicker")
+                        .remove("ringControllerOn").apply();
                 settingsReturnGroup = 3; // Display
                 handler.postDelayed(() -> openPanel(themeSheet, gearBtn), 350);
             }
@@ -1191,6 +1341,15 @@ public class MainActivity extends Activity {
 
         LinearLayout chipRow = new LinearLayout(this);
         chipRow.setOrientation(LinearLayout.HORIZONTAL);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        // Number inside the arc (code98), same reading as panel.
+        mainTempArc = new Icons.TempArcView(this, Theme.accent(),
+                Theme.muted());
+        mainTempArc.setArcText(Theme.text(), "CPU °C");
+        LinearLayout.LayoutParams mainArcLp =
+                new LinearLayout.LayoutParams(dp(52), dp(52));
+        mainArcLp.rightMargin = dp(8);
+        chipRow.addView(mainTempArc, mainArcLp);
         LinearLayout.LayoutParams chipRowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         chipRowLp.topMargin = dp(12);
@@ -1207,6 +1366,8 @@ public class MainActivity extends Activity {
         }
         left.addView(chipRow, chipRowLp);
         chips[1].setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
+        // Temp number lives inside the arc now; chip would repeat it.
+        chips[0].setVisibility(View.GONE);
 
         left.addView(text("No root · Only lowers limits", 12, Theme.muted(), false),
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
@@ -1223,36 +1384,57 @@ public class MainActivity extends Activity {
         right.setClipChildren(false);
         right.setClipToPadding(false);
 
-        // Mode named once, small, above the rows (no hero repetition).
-        activeLine = text("ACTIVE MODE · Balanced", 13,
-                Theme.accent2(), true);
-        activeLine.setLetterSpacing(0.10f);
-        right.addView(activeLine, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(24)));
-
+        // No ACTIVE MODE line (Kenjiro photo code94): the check +
+        // selected row already name the active mode. Status below
+        // is only for applying / restoring / errors / notices.
         statusLine = text("", 13, Theme.accent(), true);
         statusLine.setSingleLine(false);
         statusLine.setMaxLines(2);
         LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
         statusLp.bottomMargin = dp(6);
         right.addView(statusLine, statusLp);
 
-        int[] order = {0, 1, 2, TuneEngine.MODE_AUTO, TuneEngine.MODE_STOCK};
+        int[] order = {0, 1, 2, TuneEngine.MODE_AUTO,
+                TuneEngine.MODE_CUSTOM, TuneEngine.MODE_STOCK};
+        // Gliding pill behind the rows, same motion as panel.
+        mainModeStack = new FrameLayout(this);
+        mainModeStack.setClipChildren(false);
+        mainModeStack.setClipToPadding(false);
+        mainModePill = new View(this);
+        mainModePill.setBackground(glass(32,
+                Theme.withAlpha(Theme.accent(), 230), 1.6f,
+                Theme.withAlpha(Theme.accent(), 64),
+                Theme.withAlpha(Theme.accent2(), 40)));
+        mainModePill.setAlpha(0f);
+        mainModePill.setFocusable(false);
+        mainModePill.setClickable(false);
+        mainModeStack.addView(mainModePill,
+                new FrameLayout.LayoutParams(dp(10), dp(10)));
+        mainModeCol = new LinearLayout(this);
+        mainModeCol.setOrientation(LinearLayout.VERTICAL);
+        mainModeCol.setClipChildren(false);
+        mainModeCol.setClipToPadding(false);
+        mainModeStack.addView(mainModeCol, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         for (int i = 0; i < order.length; i++) {
             LinearLayout row = buildModeRow(order[i]);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
-            if (i > 0) lp.topMargin = dp(8);
-            right.addView(row, lp);
+            if (i > 0) lp.topMargin = dp(5);
+            mainModeCol.addView(row, lp);
         }
+        right.addView(mainModeStack, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         applyBtn = new ShineButton(this);
         stylePillButton(applyBtn, 16);
         makeFocusable(applyBtn, 28f);
         applyBtn.setOnClickListener(v -> applySelectedDirect());
         LinearLayout.LayoutParams applyLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
-        applyLp.topMargin = dp(10);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        applyLp.topMargin = dp(8);
         right.addView(applyBtn, applyLp);
         return right;
     }
@@ -1269,7 +1451,7 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(10), dp(16), dp(10));
+        row.setPadding(dp(16), dp(6), dp(16), dp(6));
         makeFocusable(row, 32f); // pill row
         row.setOnClickListener(v -> selectMode(mode, true));
 
@@ -1282,18 +1464,22 @@ public class MainActivity extends Activity {
         iconLp.gravity = Gravity.CENTER;
         iconBox.addView(icon, iconLp);
         modeIconViews[mode] = icon;
-        row.addView(iconBox, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        row.addView(iconBox, new LinearLayout.LayoutParams(dp(42), dp(42)));
 
         LinearLayout labels = new LinearLayout(this);
         labels.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         labelsLp.leftMargin = dp(14);
-        labels.addView(text(ModeController.modeName(mode), 18, Theme.text(), true));
+        labels.addView(text(ModeController.modeName(mode), 17, Theme.text(), true));
         TextView sub = text(mode == TuneEngine.MODE_AUTO
                 ? "Target " + AutoFps.target(this)
                         + " FPS · long-press changes target"
                 : MODE_SUBS[mode], 12, Theme.muted(), false);
+        if (mode == TuneEngine.MODE_CUSTOM) {
+            customSubView = sub;
+            sub.setText(customSubText());
+        }
         if (mode == TuneEngine.MODE_AUTO) {
             autoSubView = sub;
             row.setOnLongClickListener(v -> {
@@ -1378,13 +1564,19 @@ public class MainActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        activeInstance = new java.lang.ref.WeakReference<>(this);
         foreground = true;
+        FpsHudService.setMainForeground(true); // HUD never covers own app
         // ColdTune is in front now: a game left behind is no longer
         // the current foreground, so Clear RAM may close it.
         QuickPanelService.noteCurrentTop(getPackageName());
         // App resume is a revival path: if LMK killed the survival
         // service while playing, restart it now that we are front.
         MemoryShield.reconcile(this, "app resume", false);
+        // LED/fan drift check on app open (code96), incl. first
+        // open after an update install.
+        LedRestore.restoreAsync(this, "app resume");
+        FanRestore.restoreAsync(this, "app resume");
         if (ColdTuneService.panelSurvival(this)
                 || CacheGuard.isEnabled(this)
                 || MemoryShield.isEnabled(this)) {
@@ -1414,7 +1606,8 @@ public class MainActivity extends Activity {
             // Returning from system settings can drop focus; restore it
             // to a setup control so the D-pad keeps working.
             if (!isSetupControl(getCurrentFocus())) {
-                focusSetupControl(setupDefaultFocus());
+                focusSetupControl(isSetupControl(selectedSetupView)
+                        ? selectedSetupView : setupDefaultFocus());
             }
         }
         if (!busy) refreshDetection(false);
@@ -1426,7 +1619,14 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        if (activeInstance != null && activeInstance.get() == this) {
+            activeInstance.clear();
+        }
         foreground = false;
+        FpsHudService.setMainForeground(false); // HUD may return over game
+        // Reopening main/sheets starts touch mode (ring hidden).
+        // Setup keeps mode across Android permission screens.
+        if (!setupVisible) controllerRingOn = false;
         QuickPanelService.noteMainPaused();
         handler.removeCallbacks(ticker);
         handler.removeCallbacks(setupPoll);
@@ -1460,6 +1660,13 @@ public class MainActivity extends Activity {
             blockMainInput(false);
         }
         super.onPause();
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            noteTouchInput();
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -1503,13 +1710,18 @@ public class MainActivity extends Activity {
             if (code == KeyEvent.KEYCODE_BUTTON_B
                     || code == KeyEvent.KEYCODE_BACK) {
                 if (first) {
-                    if (setupStep > 1) goSetupStep(setupStep - 1);
+                    if (setupStep == 2 && permIndex > 0)
+                        showPermIndex(permIndex - 1);
+                    else if (setupStep > 1) goSetupStep(setupStep - 1);
                     else if (setupReplay) finishSetup();
                     else finish();
                 }
                 return true;
             }
-            if (dpad) return handleSetupKey(code);
+            if (dpad) {
+                noteControllerNavigation();
+                return handleSetupKey(code);
+            }
             if (activate) return first && handleSetupKey(code) || true;
             return gamepadButton;
         }
@@ -1530,6 +1742,7 @@ public class MainActivity extends Activity {
                 }
                 return true;
             }
+            if (dpad) noteControllerNavigation();
             if (inputTrapped())
                 return dpad || activate || gamepadButton;
             if (dpad) {
@@ -1554,6 +1767,14 @@ public class MainActivity extends Activity {
             return gamepadButton;
         }
 
+        if (down && dpad) {
+            noteControllerNavigation();
+            moveMainFocus(code == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP
+                    : code == KeyEvent.KEYCODE_DPAD_DOWN ? View.FOCUS_DOWN
+                    : code == KeyEvent.KEYCODE_DPAD_LEFT ? View.FOCUS_LEFT
+                    : View.FOCUS_RIGHT);
+            return true;
+        }
         if (down && first) {
             if (code == KeyEvent.KEYCODE_BUTTON_B
                     || code == KeyEvent.KEYCODE_BACK) {
@@ -1611,7 +1832,6 @@ public class MainActivity extends Activity {
      * and latch reason are recorded for Copy report INPUT.
      */
     private boolean handleStickMotion(MotionEvent event, String via) {
-        if (!setupVisible && !sheetOpen && !sheetAnimating) return false;
         float ax = event.getAxisValue(MotionEvent.AXIS_X);
         float ay = event.getAxisValue(MotionEvent.AXIS_Y);
         float az = event.getAxisValue(MotionEvent.AXIS_Z);
@@ -1636,6 +1856,12 @@ public class MainActivity extends Activity {
                 + " chain=" + sheetFocusChain().size() + ringState();
 
         if (!r.step) {
+            if (r.direction != 0 && !controllerRingOn) {
+                // Stick moved to navigate even though latch/edge held
+                // the step: ring turns on where selection already is.
+                noteControllerNavigation();
+                showRingOnCurrentSelection();
+            }
             if ("neutral-reset".equals(r.reason)) {
                 recordInput(prefix + " decision=neutral-reset");
             } else if ("neutral".equals(r.reason)
@@ -1654,9 +1880,13 @@ public class MainActivity extends Activity {
                 recordInputThrottled(r.reason + "-" + r.direction,
                         prefix + " decision=" + r.reason);
             }
-            return true;
+            // Main layer: only consume deflected stick events, so
+            // neutral generic motion keeps stock behavior.
+            return setupVisible || sheetOpen || sheetAnimating
+                    || r.direction != 0;
         }
 
+        noteControllerNavigation();
         String decision;
         if (setupVisible) {
             handleSetupKey(r.direction == View.FOCUS_UP
@@ -1667,8 +1897,11 @@ public class MainActivity extends Activity {
                     ? KeyEvent.KEYCODE_DPAD_LEFT
                     : KeyEvent.KEYCODE_DPAD_RIGHT);
             decision = "setup-move";
-        } else {
+        } else if (sheetOpen || sheetAnimating) {
             decision = moveSheetFocus(r.direction);
+        } else {
+            moveMainFocus(r.direction);
+            decision = "main-move:" + viewLabel(selectedMainView);
         }
         recordInput(prefix + " decision=" + decision + ringState());
         return true;
@@ -1680,11 +1913,11 @@ public class MainActivity extends Activity {
         if (entranceDone || reducedMotion) { entranceDone = true; return; }
         entranceDone = true;
         entranceAnimating = true;
+        if (mainModePill != null) mainModePill.setAlpha(0f);
         if (focusRing != null) focusRing.hold();
         List<View> views = new ArrayList<>();
         views.add(feedCard);
-        views.add(activeLine);
-        for (LinearLayout r : modeRows) views.add(r);
+                for (LinearLayout r : modeRows) views.add(r);
         views.add(applyBtn);
         for (int i = 0; i < views.size(); i++) {
             View v = views.get(i);
@@ -1705,6 +1938,10 @@ public class MainActivity extends Activity {
         // mode row once the last row settles (no float/below-then-up).
         handler.postDelayed(() -> {
             entranceAnimating = false;
+            if (mainModePill != null) {
+                prevPillMode = -2;
+                moveMainPill(false);
+            }
             if (!setupVisible && !sheetOpen && !sheetAnimating
                     && focusRing != null) {
                 View landing = selectedMainView != null
@@ -1743,6 +1980,7 @@ public class MainActivity extends Activity {
     }
 
     private void openPanel(final LinearLayout panel, final View opener) {
+        ringRestorePendingSheet = false;
         refreshQuickPanelRows();
         refreshSettingsSummaries();
         final int gen = ++sheetTransitionGen;
@@ -1991,10 +2229,17 @@ public class MainActivity extends Activity {
 
     private LinearLayout settingsRowH(String title, String subtitle, View valueView,
                                       Runnable onTap, int heightDp) {
+        return settingsRowH(title, subtitle, valueView, onTap,
+                heightDp, 7, 6);
+    }
+
+    private LinearLayout settingsRowH(String title, String subtitle, View valueView,
+                                      Runnable onTap, int heightDp,
+                                      int padVDp, int marginTopDp) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(14), dp(7), dp(14), dp(7));
+        row.setPadding(dp(14), dp(padVDp), dp(14), dp(padVDp));
         row.setBackground(glass(25, Color.argb(48, 255, 255, 255), 1f,
                 Color.argb(34, 255, 255, 255), Color.argb(18, 255, 255, 255)));
         makeFocusable(row, 25f);
@@ -2009,7 +2254,7 @@ public class MainActivity extends Activity {
         if (valueView != null) row.addView(valueView);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(heightDp));
-        lp.topMargin = dp(6);
+        lp.topMargin = dp(marginTopDp);
         row.setLayoutParams(lp);
         return row;
     }
@@ -2023,21 +2268,63 @@ public class MainActivity extends Activity {
         return t;
     }
 
-    private void refreshTogglePills() {
-        TextView a = togglePill(animationsPref);
-        animToggleValue.setText(a.getText());
-        animToggleValue.setTextColor(a.getCurrentTextColor());
-        animToggleValue.setBackground(a.getBackground());
-        TextView w = togglePill(showWattsPref);
-        wattsToggleValue.setText(w.getText());
-        wattsToggleValue.setTextColor(w.getCurrentTextColor());
-        wattsToggleValue.setBackground(w.getBackground());
-        if (bootToggleValue != null) {
-            TextView b = togglePill(bootReapplyPref);
-            bootToggleValue.setText(b.getText());
-            bootToggleValue.setTextColor(b.getCurrentTextColor());
-            bootToggleValue.setBackground(b.getBackground());
+    /**
+     * Toggle morph (code97): pill slides/pops and its drawn icon
+     * fills in. Icon + ON/OFF text both stay. No motion when the
+     * state did not change or Animations is off.
+     */
+    private void setTogglePill(TextView pill, boolean on) {
+        if (pill == null) return;
+        boolean changed = !pill.getText().toString()
+                .equals(on ? "ON" : "OFF");
+        TextView t = togglePill(on);
+        pill.setText(t.getText());
+        pill.setTextColor(t.getCurrentTextColor());
+        pill.setBackground(t.getBackground());
+        Icons.IconView icon = toggleIcons.get(pill);
+        if (icon != null) {
+            icon.setTint(on ? Theme.accent() : Theme.muted());
+            icon.setMorph(on, changed && !reducedMotion);
         }
+        if (changed && !reducedMotion) {
+            pill.setTranslationX(dpf(on ? -6 : 6));
+            pill.setScaleX(0.88f); pill.setScaleY(0.88f);
+            pill.animate().translationX(0f).scaleX(1f).scaleY(1f)
+                    .setDuration(340).setInterpolator(POP).start();
+        } else {
+            pill.setTranslationX(0f);
+            pill.setScaleX(1f); pill.setScaleY(1f);
+        }
+    }
+
+    /** Settings value cell: morphing drawn icon + ON/OFF pill. */
+    private LinearLayout toggleValue(int icon, boolean on,
+                                     TextView[] pillOut) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        Icons.IconView iv = new Icons.IconView(this, icon,
+                on ? Theme.accent() : Theme.muted());
+        iv.setMorph(on, false);
+        box.addView(iv, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        TextView pill = togglePill(on);
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pillLp.leftMargin = dp(8);
+        box.addView(pill, pillLp);
+        toggleIcons.put(pill, iv);
+        pillOut[0] = pill;
+        return box;
+    }
+
+    private void refreshTogglePills() {
+        setTogglePill(animToggleValue, animationsPref);
+        setTogglePill(wattsToggleValue, showWattsPref);
+        if (bootToggleValue != null) {
+            setTogglePill(bootToggleValue, bootReapplyPref);
+        }
+        setTogglePill(matchLedToggleValue, Theme.matchLed());
         refreshQuickPanelRows();
         refreshCacheGuardRow();
         refreshShieldRow();
@@ -2048,10 +2335,7 @@ public class MainActivity extends Activity {
     /** Cache Guard toggle pill + live drop stats in the subtitle. */
     private void refreshCacheGuardRow() {
         if (guardToggleValue == null) return;
-        TextView g = togglePill(CacheGuard.isEnabled(this));
-        guardToggleValue.setText(g.getText());
-        guardToggleValue.setTextColor(g.getCurrentTextColor());
-        guardToggleValue.setBackground(g.getBackground());
+        setTogglePill(guardToggleValue, CacheGuard.isEnabled(this));
         if (guardRowSubtitle != null) {
             guardRowSubtitle.setText(CacheGuard.subtitle());
         }
@@ -2073,10 +2357,7 @@ public class MainActivity extends Activity {
     /** Memory Shield pill + state subtitle (Off / On / unavailable / error). */
     private void refreshShieldRow() {
         if (shieldToggleValue == null) return;
-        TextView g = togglePill(MemoryShield.isEnabled(this));
-        shieldToggleValue.setText(g.getText());
-        shieldToggleValue.setTextColor(g.getCurrentTextColor());
-        shieldToggleValue.setBackground(g.getBackground());
+        setTogglePill(shieldToggleValue, MemoryShield.isEnabled(this));
         if (shieldRowSubtitle != null) {
             shieldRowSubtitle.setText(MemoryShield.subtitle(this));
         }
@@ -2207,10 +2488,7 @@ public class MainActivity extends Activity {
 
     private void refreshFpsHudRow() {
         if (fpsHudToggleValue == null) return;
-        TextView g = togglePill(FpsMeter.hudEnabled(this));
-        fpsHudToggleValue.setText(g.getText());
-        fpsHudToggleValue.setTextColor(g.getCurrentTextColor());
-        fpsHudToggleValue.setBackground(g.getBackground());
+        setTogglePill(fpsHudToggleValue, FpsMeter.hudEnabled(this));
         refreshSettingsSummaries();
     }
 
@@ -2233,10 +2511,7 @@ public class MainActivity extends Activity {
     private void refreshQuickPanelRows() {
         if (quickToggleValue == null) return;
         boolean on = QuickPanel.isEnabled(this) && QuickPanel.ready(this);
-        TextView q = togglePill(on);
-        quickToggleValue.setText(q.getText());
-        quickToggleValue.setTextColor(q.getCurrentTextColor());
-        quickToggleValue.setBackground(q.getBackground());
+        setTogglePill(quickToggleValue, on);
         if (quickRowSubtitle != null) {
             quickRowSubtitle.setText(QuickPanel.statusText(this));
         }
@@ -2259,28 +2534,12 @@ public class MainActivity extends Activity {
     }
 
     private void refreshTriggerPill(TextView pill, boolean on) {
-        if (pill == null) return;
-        TextView t = togglePill(on);
-        pill.setText(t.getText());
-        pill.setTextColor(t.getCurrentTextColor());
-        pill.setBackground(t.getBackground());
+        setTogglePill(pill, on);
     }
 
     /** Settings value cell: drawn icon + ON/OFF pill. */
     private LinearLayout triggerValue(int icon, boolean on, TextView[] pillOut) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.HORIZONTAL);
-        box.setGravity(Gravity.CENTER_VERTICAL);
-        Icons.IconView iv = new Icons.IconView(this, icon, Theme.accent());
-        box.addView(iv, new LinearLayout.LayoutParams(dp(24), dp(24)));
-        TextView pill = togglePill(on);
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        pillLp.leftMargin = dp(8);
-        box.addView(pill, pillLp);
-        pillOut[0] = pill;
-        return box;
+        return toggleValue(icon, on, pillOut);
     }
 
     private void afterTriggerChange(String message) {
@@ -2532,6 +2791,11 @@ public class MainActivity extends Activity {
                         : ViewGroup.FOCUS_BLOCK_DESCENDANTS);
                 page.setAlpha(1f);
                 page.setTranslationX(0f);
+                page.setScaleX(1f); page.setScaleY(1f);
+                for (int i = 0; i < page.getChildCount(); i++) {
+                    page.getChildAt(i).setAlpha(1f);
+                    page.getChildAt(i).setTranslationY(0f);
+                }
             }
             settingsPageAnimating = false;
             View landing = explicitTarget != null ? explicitTarget
@@ -2572,6 +2836,17 @@ public class MainActivity extends Activity {
                 + " ringFirst=" + viewLabel(landing));
         incoming.setAlpha(0f);
         incoming.setTranslationX(dpf(22) * dir);
+        // Group-card morph: incoming page grows from the card side,
+        // rows stagger in; ring stays hidden until landing (above).
+        incoming.setPivotX(dir > 0 ? 0f : incoming.getWidth());
+        incoming.setPivotY(0f);
+        incoming.setScaleX(0.96f);
+        incoming.setScaleY(0.97f);
+        for (int i = 0; i < incoming.getChildCount(); i++) {
+            View child = incoming.getChildAt(i);
+            child.setAlpha(0f);
+            child.setTranslationY(dpf(14));
+        }
         incoming.setVisibility(View.VISIBLE);
         if (landing != null) landing.requestFocus(); // best-effort only
         ValueAnimator a = anim(300);
@@ -2580,9 +2855,20 @@ public class MainActivity extends Activity {
             float t = (float) x.getAnimatedValue();
             incoming.setAlpha(t);
             incoming.setTranslationX(dpf(22) * dir * (1f - t));
+            incoming.setScaleX(0.96f + 0.04f * t);
+            incoming.setScaleY(0.97f + 0.03f * t);
+            for (int i = 0; i < incoming.getChildCount(); i++) {
+                float local = Math.max(0f, Math.min(1f,
+                        t * 1.6f - i * 0.08f));
+                View child = incoming.getChildAt(i);
+                child.setAlpha(local);
+                child.setTranslationY(dpf(14) * (1f - local));
+            }
             if (outgoing != null) {
                 outgoing.setAlpha(1f - t);
                 outgoing.setTranslationX(dpf(-14) * dir * t);
+                outgoing.setScaleX(1f - 0.02f * t);
+                outgoing.setScaleY(1f - 0.015f * t);
             }
         });
         a.addListener(new AnimatorListenerAdapter() {
@@ -2601,6 +2887,14 @@ public class MainActivity extends Activity {
                 }
                 incoming.setAlpha(1f);
                 incoming.setTranslationX(0f);
+                incoming.setScaleX(1f); incoming.setScaleY(1f);
+                for (int i = 0; i < incoming.getChildCount(); i++) {
+                    incoming.getChildAt(i).setAlpha(1f);
+                    incoming.getChildAt(i).setTranslationY(0f);
+                }
+                if (outgoing != null) {
+                    outgoing.setScaleX(1f); outgoing.setScaleY(1f);
+                }
                 settingsPageAnimating = false;
                 // First visible ring position = landing item, snapped
                 // (ring was reset/hidden during the crossfade).
@@ -2728,7 +3022,7 @@ public class MainActivity extends Activity {
         makeFocusable(card, 20f);
         card.setOnClickListener(v -> openSettingsGroup(group));
         card.addView(new Icons.IconView(this, SETTINGS_GROUP_ICONS[group],
-                Theme.accent()), new LinearLayout.LayoutParams(dp(30), dp(30)));
+                Theme.accent()), new LinearLayout.LayoutParams(dp(26), dp(26)));
         LinearLayout labels = new LinearLayout(this);
         labels.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
@@ -2809,16 +3103,17 @@ public class MainActivity extends Activity {
         // ---- 1 Quick Panel ----
         LinearLayout quickPage = settingsGroupPage("Quick Panel",
                 "Open the menu inside your game.");
-        quickToggleValue = togglePill(QuickPanel.isEnabled(this)
-                && QuickPanel.ready(this));
+        TextView[] pillBox = new TextView[1];
         LinearLayout quickRow = settingsRow("Quick Panel",
-                QuickPanel.statusText(this), quickToggleValue,
+                QuickPanel.statusText(this),
+                toggleValue(Icons.PANEL, QuickPanel.isEnabled(this)
+                        && QuickPanel.ready(this), pillBox),
                 this::toggleQuickPanel);
+        quickToggleValue = pillBox[0];
         quickRowSubtitle = (TextView) ((LinearLayout) quickRow.getChildAt(0))
                 .getChildAt(1);
         quickPage.addView(quickRow);
         settingsGroupFirstRow[1] = quickRow;
-        TextView[] pillBox = new TextView[1];
         quickPage.addView(settingsRow("M1 / M2 buttons",
                 "Rear buttons open and close the panel",
                 triggerValue(Icons.PANEL, QuickPanel.triggerM1M2(this), pillBox),
@@ -2896,12 +3191,13 @@ public class MainActivity extends Activity {
                 });
         perfPage.addView(autoRow);
         settingsGroupFirstRow[2] = autoRow;
-        bootToggleValue = togglePill(bootReapplyPref);
         perfPage.addView(settingsRow("Reapply on boot",
-                "Your last mode comes back after restart", bootToggleValue, () -> {
+                "Your last mode comes back after restart",
+                toggleValue(Icons.CLOCK, bootReapplyPref, pillBox), () -> {
                     bootReapplyPref = !bootReapplyPref;
                     ModeController.setBootReapply(this, bootReapplyPref);
-                    if (bootReapplyPref && activeMode >= 0 && activeMode < 3) {
+                    if (bootReapplyPref && ModeController.isManualMode(activeMode)
+                            && activeMode != TuneEngine.MODE_CUSTOM) {
                         ModeController.recordVerifiedMode(this, activeMode);
                     }
                     refreshTogglePills();
@@ -2910,6 +3206,7 @@ public class MainActivity extends Activity {
                             : "After restart, the console will stay on Stock.",
                             Toast.LENGTH_SHORT).show();
                 }));
+        bootToggleValue = pillBox[0];
         perfPage.addView(settingsRow("Add quick tile",
                 "Change modes from Quick Settings", chevronIcon(),
                 this::requestAddTile));
@@ -2932,18 +3229,21 @@ public class MainActivity extends Activity {
         // ---- 3 Memory ----
         LinearLayout memoryPage = settingsGroupPage("Memory",
                 "Keep your game and ColdTune alive.");
-        shieldToggleValue = togglePill(MemoryShield.isEnabled(this));
         shieldRow = settingsRow("Memory Shield",
                 "Protects ColdTune and your game from Android memory kills",
-                shieldToggleValue, this::toggleMemoryShield);
+                toggleValue(Icons.SHIELD, MemoryShield.isEnabled(this),
+                        pillBox), this::toggleMemoryShield);
+        shieldToggleValue = pillBox[0];
         shieldRowSubtitle = (TextView) ((LinearLayout) shieldRow.getChildAt(0))
                 .getChildAt(1);
         memoryPage.addView(shieldRow);
         settingsGroupFirstRow[3] = shieldRow;
-        guardToggleValue = togglePill(CacheGuard.isEnabled(this));
         LinearLayout guardRow = settingsRow("Cache Guard",
-                CacheGuard.subtitle(), guardToggleValue,
+                CacheGuard.subtitle(),
+                toggleValue(Icons.MEMORY, CacheGuard.isEnabled(this),
+                        pillBox),
                 this::toggleCacheGuard);
+        guardToggleValue = pillBox[0];
         guardRowSubtitle = (TextView) ((LinearLayout) guardRow.getChildAt(0))
                 .getChildAt(1);
         memoryPage.addView(guardRow);
@@ -2959,26 +3259,36 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---- 4 Display ----
+        // Six rows (code113 removed Animate HUD bars with the
+        // bars): 44dp rows; 47 header + 6x50 = 347 of 356dp.
         LinearLayout displayPage = settingsGroupPage("Display",
                 "What you see on screen.");
-        fpsHudToggleValue = togglePill(FpsMeter.hudEnabled(this));
-        LinearLayout hudRow = settingsRow("FPS HUD",
-                "FPS, Auto step, RAM and temperature over games", fpsHudToggleValue,
-                this::toggleFpsHud);
+        LinearLayout hudRow = settingsRowH("FPS HUD",
+                "Drag it anywhere over games",
+                toggleValue(Icons.HUD, FpsMeter.hudEnabled(this), pillBox),
+                this::toggleFpsHud, 44);
+        fpsHudToggleValue = pillBox[0];
         displayPage.addView(hudRow);
         settingsGroupFirstRow[4] = hudRow;
+        displayPage.addView(settingsRowH("Reset HUD position",
+                "Back to the top-left corner", chevronIcon(), () -> {
+                    FpsHudService.resetPosition(this);
+                    Toast.makeText(this, "HUD position reset.",
+                            Toast.LENGTH_SHORT).show();
+                }, 44));
         themeRowValue = text(Theme.NAMES[Theme.index()]
-                + (Theme.matchLed() ? " · LED" : ""), 13, Theme.accent(), true);
-        displayPage.addView(settingsRow("Theme",
+                + (Theme.matchLed() ? " \u00b7 LED" : ""), 13, Theme.accent(), true);
+        displayPage.addView(settingsRowH("Theme",
                 "Colors for the app and panel", themeRowValue,
-                () -> openChildSheet(themeSheet, 3)));
-        matchLedToggleValue = togglePill(Theme.matchLed());
-        displayPage.addView(settingsRow("Match LED color",
-                "App accent follows your stick LED", matchLedToggleValue,
-                this::toggleMatchLed));
-        animToggleValue = togglePill(animationsPref);
-        displayPage.addView(settingsRow("Animations",
-                "Smooth interface motion", animToggleValue, () -> {
+                () -> openChildSheet(themeSheet, 3), 44));
+        displayPage.addView(settingsRowH("Match LED color",
+                "App accent follows your stick LED",
+                toggleValue(Icons.LED, Theme.matchLed(), pillBox),
+                this::toggleMatchLed, 44));
+        matchLedToggleValue = pillBox[0];
+        displayPage.addView(settingsRowH("Animations",
+                "Smooth interface motion",
+                toggleValue(Icons.BOLT, animationsPref, pillBox), () -> {
                     animationsPref = !animationsPref;
                     getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                             .putBoolean("animations", animationsPref).apply();
@@ -2989,16 +3299,18 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) { }
                     reducedMotion = systemOff || !animationsPref;
                     refreshTogglePills();
-                }));
-        wattsToggleValue = togglePill(showWattsPref);
-        displayPage.addView(settingsRow("Show power use",
-                "Watts chip on the main screen", wattsToggleValue, () -> {
+                }, 44));
+        animToggleValue = pillBox[0];
+        displayPage.addView(settingsRowH("Show power use",
+                "Watts chip on the main screen",
+                toggleValue(Icons.GAUGE, showWattsPref, pillBox), () -> {
                     showWattsPref = !showWattsPref;
                     getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                             .putBoolean("showWatts", showWattsPref).apply();
                     chips[1].setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
                     refreshTogglePills();
-                }));
+                }, 44));
+        wattsToggleValue = pillBox[0];
         settingsPages[4] = displayPage;
         pages.addView(displayPage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3017,9 +3329,10 @@ public class MainActivity extends Activity {
                 .getChildAt(1);
         appPage.addView(updateRow);
         settingsGroupFirstRow[5] = updateRow;
-        autoCheckToggleValue = togglePill(Updater.autoCheck(this));
         appPage.addView(settingsRowH("Auto check for updates",
-                "Once a day, from GitHub releases", autoCheckToggleValue, () -> {
+                "Once a day, from GitHub releases",
+                toggleValue(Icons.DOWNLOAD, Updater.autoCheck(this),
+                        pillBox), () -> {
                     boolean on = !Updater.autoCheck(this);
                     Updater.setAutoCheck(this, on);
                     refreshUpdateRows();
@@ -3028,6 +3341,7 @@ public class MainActivity extends Activity {
                             : "Automatic update checks off.",
                             Toast.LENGTH_SHORT).show();
                 }, 44));
+        autoCheckToggleValue = pillBox[0];
         channelValue = text(Updater.channelName(this), 13, Theme.accent(), true);
         appPage.addView(settingsRowH("Update channel",
                 "Stable, or Beta for pre-releases", channelValue, () -> {
@@ -3064,7 +3378,7 @@ public class MainActivity extends Activity {
                 "Create a .log file to share", chevronIcon(),
                 this::copyReport, 44));
         appPage.addView(settingsRowH("About ColdTune",
-                "Version 1.0.2 · Created by Kenny-PR",
+                "Version 1.0.2-animations2-test · Created by Kenny-PR",
                 chevronIcon(), () -> openChildSheet(aboutSheet, 4), 44));
         settingsPages[5] = appPage;
         pages.addView(appPage, new FrameLayout.LayoutParams(
@@ -3114,10 +3428,7 @@ public class MainActivity extends Activity {
             updateRowSubtitle.setText(updateRowSubtitleText());
         }
         if (autoCheckToggleValue != null) {
-            TextView t = togglePill(Updater.autoCheck(this));
-            autoCheckToggleValue.setText(t.getText());
-            autoCheckToggleValue.setTextColor(t.getCurrentTextColor());
-            autoCheckToggleValue.setBackground(t.getBackground());
+            setTogglePill(autoCheckToggleValue, Updater.autoCheck(this));
         }
         if (channelValue != null) {
             channelValue.setText(Updater.channelName(this));
@@ -3171,6 +3482,9 @@ public class MainActivity extends Activity {
         updateSheet.addView(updateStatusText, statusLp);
 
         ScrollView notesScroll = new ScrollView(this);
+        // ScrollView is focusable by default; it must never be a
+        // ring stop (floating blank, same bug as panel code90).
+        notesScroll.setFocusable(false);
         notesScroll.setVerticalScrollBarEnabled(false);
         notesScroll.setHorizontalScrollBarEnabled(false);
         notesScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -3355,21 +3669,79 @@ public class MainActivity extends Activity {
     // ---------- theme picker ----------
 
     private void applyThemeChoice(int idx) {
+        applyThemeChoice(idx, themeCards[Theme.clampIndex(idx)]);
+    }
+
+    /**
+     * Theme commit (code97): circular reveal spreads from the
+     * card pressed, then recreate applies the palette. Preview
+     * live-recolor unchanged; ring layer stays on top and the
+     * selection never moves during the reveal.
+     */
+    private void applyThemeChoice(int idx, View source) {
+        if (themeCommitting) return;
+        themeCommitting = true;
         getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                 .putInt("theme", Theme.clampIndex(idx))
-                .putBoolean("reopenThemePicker", true).apply();
-        Theme.load(this);
-        recreate();
-        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+                .putBoolean("reopenThemePicker", true)
+                .putBoolean("ringControllerOn", controllerRingOn).apply();
+        int[] pal = Theme.palette(idx);
+        revealThenRecreate(source, pal[1], pal[4]);
     }
 
     private void toggleMatchLed() {
+        toggleMatchLed(themeMatchCard);
+    }
+
+    private void toggleMatchLed(View source) {
+        if (themeCommitting) return;
+        themeCommitting = true;
         getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                 .putBoolean("themeMatchLed", !Theme.matchLed())
-                .putInt("reopenSettingsGroup", 3).apply();
-        Theme.load(this);
-        recreate();
-        overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+                .putInt("reopenSettingsGroup", 3)
+                .putBoolean("ringControllerOn", controllerRingOn).apply();
+        revealThenRecreate(source, Theme.bgBottom(), Theme.accent());
+    }
+
+    private void revealThenRecreate(View source, int fill, int ring) {
+        if (reducedMotion || root == null || source == null) {
+            Theme.load(this);
+            recreate();
+            overridePendingTransition(android.R.anim.fade_in,
+                    android.R.anim.fade_out);
+            return;
+        }
+        int[] sLoc = new int[2];
+        int[] rLoc = new int[2];
+        source.getLocationOnScreen(sLoc);
+        root.getLocationOnScreen(rLoc);
+        float cx = sLoc[0] - rLoc[0] + source.getWidth() / 2f;
+        float cy = sLoc[1] - rLoc[1] + source.getHeight() / 2f;
+        float maxR = (float) Math.hypot(
+                Math.max(cx, root.getWidth() - cx),
+                Math.max(cy, root.getHeight() - cy));
+        Icons.RevealView reveal = new Icons.RevealView(this);
+        root.addView(reveal, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        // Ring stays visible above the reveal, selection unmoved.
+        if (focusRing != null) focusRing.bringToFront();
+        if (sheetRing != null) sheetRing.bringToFront();
+        if (setupRing != null) setupRing.bringToFront();
+        ValueAnimator a = anim(520);
+        a.setFloatValues(0f, 1f);
+        a.addUpdateListener(x -> reveal.setReveal(cx, cy,
+                maxR * (float) x.getAnimatedValue(),
+                Theme.withAlpha(fill, 235), ring));
+        a.addListener(new AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(Animator an) {
+                Theme.load(MainActivity.this);
+                recreate();
+                overridePendingTransition(android.R.anim.fade_in,
+                        android.R.anim.fade_out);
+            }
+        });
+        a.start();
     }
 
     private View themeDot(int color) {
@@ -3384,10 +3756,46 @@ public class MainActivity extends Activity {
         return d;
     }
 
+
+    /** Recolor the mini-panel preview as the ring moves; A commits. */
+    private void updateThemePreviewFor(View target) {
+        if (themePreview == null || target == null) return;
+        int idx = -2;
+        for (int i = 0; i < themeCards.length; i++)
+            if (themeCards[i] == target) idx = i;
+        if (target == themeMatchCard) idx = -1;
+        if (idx == -2) return;
+        int[] pal = Theme.palette(idx >= 0 ? idx : Theme.index());
+        int accent = idx == -1 ? Theme.accent() : pal[4];
+        int accent2 = idx == -1 ? Theme.accent2() : pal[5];
+        themePreview.setBackground(glass(18,
+                Theme.withAlpha(accent, 170), 1.2f, pal[2], pal[1]));
+        if (themePreviewTitle != null) {
+            themePreviewTitle.setText(idx == -1 ? "Match LED color"
+                    : Theme.NAMES[idx]);
+            themePreviewTitle.setTextColor(pal[6]);
+        }
+        if (themePreviewMeta != null) {
+            themePreviewMeta.setText("42°C · 60 FPS · Balanced");
+            themePreviewMeta.setTextColor(pal[7]);
+        }
+        if (themePreviewPill != null) {
+            themePreviewPill.setBackground(glass(99,
+                    Theme.withAlpha(accent, 220), 1f,
+                    Theme.withAlpha(accent, 90),
+                    Theme.withAlpha(accent2, 60)));
+        }
+        if (!reducedMotion) {
+            themePreview.setScaleX(0.985f); themePreview.setScaleY(0.985f);
+            themePreview.animate().scaleX(1f).scaleY(1f)
+                    .setDuration(220).setInterpolator(EASE).start();
+        }
+    }
+
     private void buildThemeSheet() {
         themeSheet = new LinearLayout(this);
         themeSheet.setOrientation(LinearLayout.VERTICAL);
-        themeSheet.setPadding(dp(20), dp(16), dp(20), dp(16));
+        themeSheet.setPadding(dp(18), dp(12), dp(18), dp(12));
         themeSheet.setBackground(panelGlass(26));
         themeSheet.setElevation(dpf(18));
 
@@ -3398,6 +3806,27 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(dp(24), dp(24)));
         title.addView(text("  Theme", 17, Theme.text(), true));
         themeSheet.addView(title);
+        // Live mini-panel preview: recolors as the ring moves.
+        themePreview = new LinearLayout(this);
+        themePreview.setOrientation(LinearLayout.VERTICAL);
+        themePreview.setPadding(dp(14), dp(7), dp(14), dp(7));
+        themePreviewTitle = text(Theme.NAMES[Theme.index()], 15,
+                Theme.text(), true);
+        themePreview.addView(themePreviewTitle);
+        themePreviewMeta = text("42°C · 60 FPS · Balanced", 11,
+                Theme.muted(), false);
+        themePreview.addView(themePreviewMeta);
+        themePreviewPill = new View(this);
+        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+                dp(150), dp(8));
+        pillLp.topMargin = dp(5);
+        themePreview.addView(themePreviewPill, pillLp);
+        LinearLayout.LayoutParams previewLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
+        previewLp.topMargin = dp(8);
+        themeSheet.addView(themePreview, previewLp);
+        updateThemePreviewFor(themeCards[Theme.index()] == null
+                ? themePreview : themeCards[Theme.index()]);
 
         for (int i = 0; i < Theme.NAMES.length; i++) {
             final int idx = i;
@@ -3406,12 +3835,12 @@ public class MainActivity extends Activity {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setPadding(dp(12), dp(8), dp(12), dp(8));
+            card.setPadding(dp(10), dp(5), dp(10), dp(5));
             card.setBackground(glass(20,
                     selected ? pal[4] : Theme.withAlpha(Theme.cardLine(), 120),
                     selected ? 1.8f : 1f, pal[2], pal[1]));
             makeFocusable(card, 20f);
-            card.setOnClickListener(v -> applyThemeChoice(idx));
+            card.setOnClickListener(v -> applyThemeChoice(idx, card));
             // Mini preview: theme gradient with its two accent dots.
             LinearLayout preview = new LinearLayout(this);
             preview.setOrientation(LinearLayout.HORIZONTAL);
@@ -3423,38 +3852,85 @@ public class MainActivity extends Activity {
             preview.setBackground(pg);
             preview.addView(themeDot(pal[4]));
             preview.addView(themeDot(pal[5]));
-            card.addView(preview, new LinearLayout.LayoutParams(dp(72), dp(42)));
+            card.addView(preview, new LinearLayout.LayoutParams(dp(64), dp(34)));
             LinearLayout labels = new LinearLayout(this);
             labels.setOrientation(LinearLayout.VERTICAL);
             LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             labelsLp.leftMargin = dp(14);
-            labels.addView(text(Theme.NAMES[i], 16, pal[6], true));
-            labels.addView(text(Theme.SUBS[i], 12, pal[7], false));
+            labels.addView(text(Theme.NAMES[i], 15, pal[6], true));
+            labels.addView(text(Theme.SUBS[i], 11, pal[7], false));
             card.addView(labels, labelsLp);
             if (selected) {
                 card.addView(new Icons.IconView(this, Icons.CHECK, pal[4]),
                         new LinearLayout.LayoutParams(dp(26), dp(26)));
             }
             LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
-            cardLp.topMargin = dp(7);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+            cardLp.topMargin = dp(5);
             themeSheet.addView(card, cardLp);
             themeCards[i] = card;
         }
 
+        // Match LED as a picker card too: preview follows ring, A toggles.
+        themeMatchCard = new LinearLayout(this);
+        themeMatchCard.setOrientation(LinearLayout.HORIZONTAL);
+        themeMatchCard.setGravity(Gravity.CENTER_VERTICAL);
+        themeMatchCard.setPadding(dp(10), dp(5), dp(10), dp(5));
+        themeMatchCard.setBackground(glass(20,
+                Theme.matchLed() ? Theme.accent()
+                        : Theme.withAlpha(Theme.cardLine(), 120),
+                Theme.matchLed() ? 1.8f : 1f,
+                Theme.withAlpha(Theme.card(), 160),
+                Theme.withAlpha(Theme.bgBottom(), 140)));
+        makeFocusable(themeMatchCard, 20f);
+        themeMatchCard.setOnClickListener(v -> toggleMatchLed(themeMatchCard));
+        themeMatchCard.addView(new Icons.IconView(this, Icons.LED,
+                Theme.accent()), new LinearLayout.LayoutParams(dp(30), dp(30)));
+        LinearLayout matchLabels = new LinearLayout(this);
+        matchLabels.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams matchLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        matchLp.leftMargin = dp(14);
+        matchLabels.addView(text("Match LED color", 15, Theme.text(), true));
+        matchLabels.addView(text(Theme.matchLed() ? "On · accent follows stick LED"
+                : "Off · accent follows stick LED", 11, Theme.muted(), false));
+        themeMatchCard.addView(matchLabels, matchLp);
+        if (Theme.matchLed()) {
+            themeMatchCard.addView(new Icons.IconView(this, Icons.CHECK,
+                    Theme.accent()), new LinearLayout.LayoutParams(dp(26), dp(26)));
+        }
+        LinearLayout.LayoutParams matchCardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        matchCardLp.topMargin = dp(5);
+        themeSheet.addView(themeMatchCard, matchCardLp);
+        updateThemePreviewFor(themeCards[Theme.index()]);
+
+        // Spacer pins the footer to the bottom of the fixed-height
+        // sheet, so Back can never fall below the visible screen.
+        View themeSpacer = new View(this);
+        themeSheet.addView(themeSpacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout themeFooter = new LinearLayout(this);
+        themeFooter.setOrientation(LinearLayout.HORIZONTAL);
+        themeFooter.setGravity(Gravity.CENTER_VERTICAL);
+        themeFooter.addView(text("B  Back      A  Apply", 12, Theme.muted(), true),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         Button close = new Button(this);
-        close.setText("Close");
+        close.setText("Back");
         stylePillButton(close, 13);
         close.setTextColor(Theme.accent());
         close.setBackground(new ColorDrawable(Color.TRANSPARENT));
         makeFocusable(close, 23f);
         close.setOnClickListener(v -> returnToSettingsGroup());
         LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(42));
-        closeLp.topMargin = dp(6);
-        closeLp.gravity = Gravity.END;
-        themeSheet.addView(close, closeLp);
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        themeFooter.addView(close, closeLp);
+        LinearLayout.LayoutParams themeFooterLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
+        themeFooterLp.topMargin = dp(4);
+        themeSheet.addView(themeFooter, themeFooterLp);
     }
 
     // ---------- About (premium sheet, morphs from the gear) ----------
@@ -3484,7 +3960,7 @@ public class MainActivity extends Activity {
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2 · AYN Odin2 Portal", 13, Theme.accent2(), true);
+        TextView version = text("Version 1.0.2-animations2-test · AYN Odin2 Portal", 13, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
@@ -3511,7 +3987,7 @@ public class MainActivity extends Activity {
                 {"Cold modes + Auto", "Cold to Performance · Auto 30/60/120"},
                 {"Quick panel", "M1/M2, L3+R3 or floating button"},
                 {"Fan + LED sticks", "Quiet to Sport, full RGB colors"},
-                {"FPS HUD", "Live FPS, target, temp and RAM"},
+                {"FPS HUD", "Tiny FPS, GPU, CPU, RAM and temp"},
                 {"Clear RAM + Cache Guard", "Free memory before games run out"},
                 {"Themes · No root", "Five looks, verified readback"}};
         int[] featureIcons = {Icons.TARGET, Icons.PANEL, Icons.FAN,
@@ -3650,43 +4126,30 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** Small one-line mode naming above the rows; no hero repetition. */
-    private void refreshActiveLine() {
-        if (activeLine == null) return;
-        String label;
-        if (ModeController.restoringDesiredMode >= 0) {
-            label = "ACTIVE MODE · Restoring "
-                    + ModeController.modeName(
-                            ModeController.restoringDesiredMode) + "…";
-        } else if (activeMode < 0) {
-            int desired = ModeController.desiredMode(this);
-            label = desired >= 0
-                    ? "ACTIVE MODE · " + ModeController.modeName(desired)
-                    : "ACTIVE MODE · Stock";
-        } else if (activeMode == TuneEngine.MODE_AUTO
-                && selectedMode == activeMode) {
-            label = "ACTIVE · " + AutoFps.statusLine(this);
-        } else if (selectedMode == activeMode) {
-            label = "ACTIVE MODE · " + ModeController.modeName(activeMode);
-        } else {
-            label = "ACTIVE MODE · " + ModeController.modeName(activeMode)
-                    + "  >  " + ModeController.modeName(selectedMode);
-        }
-        activeLine.setText(label);
+    /** Active mode is shown by check + row only; no text repeat. */
+    private void refreshActiveLine() { }
+
+    private String customSubText() {
+        long[] caps = TuneEngine.customCaps(this);
+        return String.format(java.util.Locale.US,
+                "Your limits %.2f GHz · %d MHz",
+                caps[caps.length - 1] / 1_000_000.0,
+                TuneEngine.customGpu(this) / 1_000_000);
     }
 
     private void refreshRows(boolean animatePop) {
-        for (int i = 0; i < 5; i++) {
+        if (customSubView != null) customSubView.setText(customSubText());
+        for (int i = 0; i < 6; i++) {
             LinearLayout row = modeRows[i];
             if (row == null) continue;
             boolean isSelected = i == selectedMode;
             boolean isActive = i == activeMode;
             row.setBackground(glass(32,
-                    isSelected ? Theme.withAlpha(Theme.accent(), 230)
+                    isSelected ? Color.argb(0, 255, 255, 255)
                             : Color.argb(56, 255, 255, 255),
-                    isSelected ? 1.6f : 1f,
-                    isSelected ? Theme.withAlpha(Theme.accent(), 64) : Color.argb(34, 255, 255, 255),
-                    isSelected ? Theme.withAlpha(Theme.accent2(), 40) : Color.argb(18, 255, 255, 255)));
+                    isSelected ? 0f : 1f,
+                    isSelected ? Color.argb(10, 255, 255, 255) : Color.argb(34, 255, 255, 255),
+                    isSelected ? Color.argb(6, 255, 255, 255) : Color.argb(18, 255, 255, 255)));
             Icons.IconView check = checkViews[i];
             boolean showCheck = isSelected || isActive;
             check.setVisibility(showCheck ? View.VISIBLE : View.INVISIBLE);
@@ -3694,17 +4157,9 @@ public class MainActivity extends Activity {
                 modeIconViews[i].setTint(isSelected ? Theme.accent()
                         : isActive ? Theme.accent2() : Theme.muted());
             }
-            float targetScale = isSelected ? 1.012f : 1f;
+            float targetScale = 1f; // pill glide carries selection
             if (animatePop && isSelected && !reducedMotion) {
-                ValueAnimator a = anim(420);
-                a.setInterpolator(POP);
-                a.setFloatValues(0.7f, 1f);
-                a.addUpdateListener(x -> {
-                    float t = (float) x.getAnimatedValue();
-                    check.setScaleX(t);
-                    check.setScaleY(t);
-                });
-                a.start();
+                check.setCheckDraw(true);
                 if (modeIconViews[i] != null) {
                     Icons.IconView modeIcon = modeIconViews[i];
                     modeIcon.setScaleX(0.75f);
@@ -3727,9 +4182,75 @@ public class MainActivity extends Activity {
                 check.setScaleY(1f);
             }
         }
+        moveMainPill(animatePop);
+    }
+
+    /** Main pill glides to the selected row like the panel pill. */
+    private void moveMainPill(boolean animate) {
+        if (mainModePill == null || mainModeCol == null
+                || modeRows[selectedMode] == null) return;
+        final View target = modeRows[selectedMode];
+        target.post(() -> {
+            if (mainModePill == null || target.getWidth() <= 0) return;
+            float toY = target.getTop();
+            float toH = target.getHeight();
+            float toW = target.getWidth();
+            if (!animate && mainPillAnim != null
+                    && mainPillAnim.isRunning()
+                    && prevPillMode == selectedMode) return;
+            if (mainPillAnim != null) mainPillAnim.cancel();
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)
+                    mainModePill.getLayoutParams();
+            boolean first = prevPillMode == -2
+                    || mainModePill.getAlpha() == 0f;
+            prevPillMode = selectedMode;
+            if (first || !animate || reducedMotion) {
+                lp.leftMargin = 0;
+                lp.topMargin = Math.round(toY);
+                lp.width = Math.round(toW);
+                lp.height = Math.round(toH);
+                mainModePill.setLayoutParams(lp);
+                mainModePill.setAlpha(1f);
+                return;
+            }
+            final float fromY = lp.topMargin;
+            final float fromH = lp.height > 0 ? lp.height : toH;
+            mainPillAnim = anim(420);
+            mainPillAnim.setFloatValues(0f, 1f);
+            mainPillAnim.addUpdateListener(x -> {
+                float t = (float) x.getAnimatedValue();
+                float stretch = (float) Math.sin(t * Math.PI) * dpf(6);
+                FrameLayout.LayoutParams p = (FrameLayout.LayoutParams)
+                        mainModePill.getLayoutParams();
+                p.leftMargin = 0;
+                p.topMargin = Math.round(
+                        fromY + (toY - fromY) * t - stretch / 2f);
+                p.width = Math.round(toW);
+                p.height = Math.round(
+                        fromH + (toH - fromH) * t + stretch);
+                mainModePill.setLayoutParams(p);
+                mainModePill.setAlpha(1f);
+            });
+            mainPillAnim.addListener(new AnimatorListenerAdapter() {
+                @Override public void onAnimationEnd(Animator a) {
+                    FrameLayout.LayoutParams p = (FrameLayout.LayoutParams)
+                            mainModePill.getLayoutParams();
+                    p.topMargin = Math.round(target.getTop());
+                    p.width = target.getWidth();
+                    p.height = target.getHeight();
+                    mainModePill.setLayoutParams(p);
+                }
+            });
+            mainPillAnim.start();
+        });
     }
 
     private void refreshDetection(boolean announce) {
+        if (ModeController.consumeCustomRestartNotice(this)) {
+            setStatus(ModeController.CUSTOM_RESTART_NOTICE
+                    + " Press Custom to reapply it.", Theme.amber());
+            logAction(ModeController.CUSTOM_RESTART_NOTICE);
+        }
         TuneEngine.State s = TuneEngine.loadState(this);
         TuneEngine.Detection d = TuneEngine.detect(this, s);
         int newActive;
@@ -3777,13 +4298,13 @@ public class MainActivity extends Activity {
         } else if (announce || (changed && prevActive < 0 && activeMode >= 0)
                 || (wasApplying && !applying && activeMode >= 0)) {
             // Also clears a stale unknown/applying status once caps settle.
-            setStatus(activeMode == TuneEngine.MODE_STOCK
-                    ? "You are on Stock. Pick a mode and tap Apply."
-                    : ModeController.modeName(activeMode) + " is active.", Theme.accent());
+            // Settled: check + row already show the active mode;
+            // do not repeat it in words (Kenjiro photo code94).
+            setStatus("", Theme.accent());
         }
         if (applying != wasApplying) refreshApplyButton();
         wasApplying = applying;
-        if (activeMode >= 0 && activeMode < 3) {
+        if (ModeController.isManualMode(activeMode)) {
             try { ColdTuneService.start(this, activeMode); }
             catch (Exception ignored) { }
         } else if (activeMode == TuneEngine.MODE_AUTO
@@ -3863,6 +4384,10 @@ public class MainActivity extends Activity {
         busy = false;
         setStatus(message, color);
         if (success) {
+            if (activeMode >= 0 && checkViews[activeMode] != null) {
+                checkViews[activeMode].setVisibility(View.VISIBLE);
+                checkViews[activeMode].setCheckDraw(!reducedMotion);
+            }
             applyBtn.setText("Active");
             applyBtn.setBackground(glass(28, Color.argb(90, 255, 255, 255), 1f,
                     Theme.accent(), Theme.accent2()));
@@ -3937,7 +4462,7 @@ public class MainActivity extends Activity {
                 ? persisted : persisted + local;
         if (merged.isEmpty()) merged = local;
         String report = ModeController.english(
-                TuneEngine.buildReport(this, merged + "\n==== FPS ====\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()))
+                TuneEngine.buildReport(this, merged + "\n==== PANEL NAV ====\n" + QuickPanelService.panelNavSummary() + "\n==== FPS ====\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()))
                 + inputSection();
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         boolean copied = false;
@@ -4130,9 +4655,20 @@ public class MainActivity extends Activity {
             batt = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         } catch (Exception ignored) { }
         if (temp != null) {
-            chips[0].setText(temp.text() + " " + temp.label.toLowerCase(Locale.US));
+            if (mainTempArc != null) {
+                mainTempArc.setTemp(temp.celsius, !reducedMotion,
+                        Theme.accent(), Theme.muted());
+                mainTempArc.setArcText(Theme.text(),
+                        temp.battery ? "BATTERY °C" : "CPU °C");
+            }
+            displayedTempMain = (float) temp.celsius;
         } else {
-            chips[0].setText("— °C");
+            displayedTempMain = -1f;
+            if (mainTempArc != null) {
+                mainTempArc.setTemp(-1, false,
+                        Theme.accent(), Theme.muted());
+                mainTempArc.setArcText(Theme.text(), "CPU °C");
+            }
         }
 
         int pct = TuneEngine.batteryPercent(this);
@@ -4173,6 +4709,11 @@ public class MainActivity extends Activity {
     private final LinearLayout[] permRows = new LinearLayout[4];
     private final CheckCircleView[] permChecks = new CheckCircleView[4];
     private final boolean[] permState = new boolean[4];
+    // Animations test (code88): one permission decision per screen.
+    private int permIndex;
+    private final boolean[] permPrevState = new boolean[4];
+    private final View[] permDots = new View[4];
+    private TextView permPreview;
     private TextView permCounter;
     private TextView continueLabel;
     private LinearLayout continueBtn;
@@ -4501,7 +5042,7 @@ public class MainActivity extends Activity {
         TextView title = text("Permissions", 27, Theme.text(), true);
         title.setGravity(Gravity.CENTER);
         step.addView(title);
-        TextView sub = text("ColdTune checks each one live. Tap a row to open its system setting.",
+        TextView sub = text("One at a time. ColdTune checks it live.",
                 13.5f, Theme.muted(), false);
         sub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
@@ -4509,6 +5050,20 @@ public class MainActivity extends Activity {
         subLp.topMargin = dp(5);
         subLp.bottomMargin = dp(10);
         step.addView(sub, subLp);
+        LinearLayout dots = new LinearLayout(this);
+        dots.setOrientation(LinearLayout.HORIZONTAL);
+        dots.setGravity(Gravity.CENTER);
+        for (int i = 0; i < 4; i++) {
+            View dot = new View(this);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(34), dp(7));
+            if (i > 0) dlp.leftMargin = dp(8);
+            dots.addView(dot, dlp);
+            permDots[i] = dot;
+        }
+        LinearLayout.LayoutParams dotsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
+        dotsLp.bottomMargin = dp(8);
+        step.addView(dots, dotsLp);
 
         String[][] rows = {
                 {"Display over other apps", "Shows the quick panel over your game"},
@@ -4540,11 +5095,23 @@ public class MainActivity extends Activity {
             permChecks[i] = new CheckCircleView(this);
             row.addView(permChecks[i], new LinearLayout.LayoutParams(dp(36), dp(36)));
             LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(72));
             if (i > 0) rlp.topMargin = dp(8);
             step.addView(row, rlp);
             permRows[i] = row;
         }
+
+        permPreview = text("", 13.5f, Theme.muted(), false);
+        permPreview.setGravity(Gravity.CENTER);
+        permPreview.setPadding(dp(18), dp(10), dp(18), dp(10));
+        permPreview.setBackground(glass(18,
+                Theme.withAlpha(Theme.accent(), 80), 1f,
+                Theme.withAlpha(Theme.card(), 110),
+                Theme.withAlpha(Theme.bgBottom(), 90)));
+        LinearLayout.LayoutParams previewLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(58));
+        previewLp.topMargin = dp(10);
+        step.addView(permPreview, previewLp);
 
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
@@ -4553,7 +5120,10 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
         footerLp.topMargin = dp(12);
         setupBackBtn = setupPill("Back", false, Icons.BACK, true);
-        setupBackBtn.setOnClickListener(v -> goSetupStep(1));
+        setupBackBtn.setOnClickListener(v -> {
+            if (permIndex > 0) showPermIndex(permIndex - 1);
+            else goSetupStep(1);
+        });
         footer.addView(setupBackBtn, new LinearLayout.LayoutParams(dp(148), dp(46)));
         permCounter = text("0 of 4 ready", 14, Theme.muted(), true);
         permCounter.setGravity(Gravity.CENTER);
@@ -4562,10 +5132,14 @@ public class MainActivity extends Activity {
         continueBtn = setupPill("Continue", true, Icons.CHEVRON, false);
         continueLabel = (TextView) continueBtn.getChildAt(0);
         continueBtn.setOnClickListener(v -> {
+            if (permIndex < 3) { showPermIndex(permIndex + 1); return; }
             if (QuickPanel.ready(this)) goSetupStep(3);
-            else Toast.makeText(this, "Display over other apps and Accessibility "
-                    + "are needed for the quick panel. The other two are optional.",
-                    Toast.LENGTH_LONG).show();
+            else {
+                Toast.makeText(this, "Display over other apps and Accessibility "
+                        + "are needed for the quick panel. The other two are optional.",
+                        Toast.LENGTH_LONG).show();
+                showPermIndex(!permState[0] ? 0 : 1);
+            }
         });
         footer.addView(continueBtn, new LinearLayout.LayoutParams(dp(196), dp(46)));
         step.addView(footer, footerLp);
@@ -4635,8 +5209,7 @@ public class MainActivity extends Activity {
     private View setupDefaultFocus() {
         if (setupStep == 1) return getStartedBtn;
         if (setupStep == 3) return startPlayingBtn;
-        for (int i = 0; i < 4; i++) if (!permState[i]) return permRows[i];
-        return continueBtn;
+        return permRows[Math.max(0, Math.min(3, permIndex))];
     }
 
     /**
@@ -4738,25 +5311,54 @@ public class MainActivity extends Activity {
         boolean up = code == KeyEvent.KEYCODE_DPAD_UP;
         boolean right = code == KeyEvent.KEYCODE_DPAD_RIGHT;
         if (setupStep != 2) return setupDefaultFocus(); // one control
-        // Step 2 chain: 4 permission rows, then Back <-> Continue footer.
-        for (int i = 0; i < 4; i++) {
-            if (f == permRows[i]) {
-                if (down) return i < 3 ? permRows[i + 1] : continueBtn;
-                if (up) return i > 0 ? permRows[i - 1] : setupBackBtn;
-                return right ? continueBtn : setupBackBtn;
-            }
-        }
-        if (f == setupBackBtn) {
-            if (right) return continueBtn;
-            if (up) return permRows[3];
-            if (down) return permRows[0];
+        // One permission on screen: row <-> Back/Next footer only.
+        if (f == permRows[permIndex]) {
+            if (down || right) return continueBtn;
+            if (up) return setupBackBtn;
             return setupBackBtn;
         }
-        // Continue (or anything unexpected)
+        if (f == setupBackBtn) {
+            if (right || down) return continueBtn;
+            if (up) return permRows[permIndex];
+            return setupBackBtn;
+        }
         if (code == KeyEvent.KEYCODE_DPAD_LEFT) return setupBackBtn;
-        if (up) return permRows[3];
-        if (down) return permRows[0];
+        if (up) return permRows[permIndex];
         return continueBtn;
+    }
+
+    /** Show exactly one permission decision; ring lands on its row. */
+    private void showPermIndex(int index) {
+        permIndex = Math.max(0, Math.min(3, index));
+        refreshSetupPermissions(false);
+        if (setupVisible && setupStep == 2) {
+            if (!reducedMotion) {
+                // Ring held while the permission row rises; landing
+                // below shows it only in controller mode (moveTo gate).
+                setupRingHeld = true;
+                if (setupRing != null) setupRing.hold();
+                final int transGen = setupTransitionGen;
+                handler.postDelayed(() -> {
+                    if (!setupVisible || setupStep != 2
+                            || transGen != setupTransitionGen) return;
+                    setupRingHeld = false;
+                    View target = selectedSetupView != null
+                            ? selectedSetupView : permRows[permIndex];
+                    if (target != null && setupRing != null) {
+                        Object tag = target.getTag();
+                        setupRing.moveTo(target,
+                                tag instanceof Float ? (Float) tag : 14f);
+                    }
+                }, 340);
+            }
+            focusSetupControl(permRows[permIndex]);
+            if (!reducedMotion && permRows[permIndex] != null) {
+                View row = permRows[permIndex];
+                row.setAlpha(0f); row.setTranslationY(dpf(12));
+                row.animate().alpha(1f).translationY(0f)
+                        .setDuration(320).setInterpolator(EASE).start();
+            }
+        }
     }
 
     private void showSetup(boolean replay) {
@@ -4868,7 +5470,9 @@ public class MainActivity extends Activity {
             handler.postDelayed(setupPoll, 1000);
             int focus = 0;
             while (focus < 4 && permState[focus]) focus++;
-            focusSetupControl(focus < 4 ? permRows[focus] : continueBtn);
+            permIndex = focus < 4 ? focus : 3;
+            refreshSetupPermissions(false);
+            focusSetupControl(permRows[permIndex]);
         } else {
             if (!reducedMotion) {
                 setupReadyCheck.setScaleX(0.5f);
@@ -4899,12 +5503,21 @@ public class MainActivity extends Activity {
                 notif};
     }
 
+    private static final String[] PERM_UNLOCKS = {
+            "Unlocks: the M1/M2 quick panel over your game.",
+            "Unlocks: M1/M2 and L3+R3 panel buttons.",
+            "Unlocks: the brightness slider in the panel. Optional.",
+            "Unlocks: active mode notification with Restore Stock. Optional."};
+
     private void refreshSetupPermissions(boolean animate) {
         if (permCounter == null) return;
         boolean[] now = currentSetupPermissions();
         int ready = 0;
         for (int i = 0; i < 4; i++) {
             if (now[i]) ready++;
+            if (permRows[i] != null)
+                permRows[i].setVisibility(i == permIndex
+                        ? View.VISIBLE : View.GONE);
             permRows[i].setBackground(now[i]
                     ? glass(18, Theme.withAlpha(Theme.accent(), 110), 1f,
                             Theme.withAlpha(Theme.blend(Theme.card(), Theme.accent(), 0.35f), 70), Theme.withAlpha(Theme.blend(Theme.bgBottom(), Theme.accent2(), 0.30f), 55))
@@ -4913,10 +5526,38 @@ public class MainActivity extends Activity {
             permChecks[i].setGranted(now[i], animate);
             permState[i] = now[i];
         }
-        permCounter.setText(ready + " of 4 ready");
+        for (int i = 0; i < 4; i++) {
+            if (permDots[i] == null) continue;
+            GradientDrawable d = new GradientDrawable();
+            d.setCornerRadius(dpf(99));
+            d.setColor(now[i] ? Theme.accent()
+                    : i == permIndex ? Theme.accent2() : Theme.cardLine());
+            permDots[i].setBackground(d);
+        }
+        if (permPreview != null)
+            permPreview.setText(PERM_UNLOCKS[permIndex]
+                    + (now[permIndex] ? "  Ready." : ""));
+        permCounter.setText("Permission " + (permIndex + 1) + " of 4 · "
+                + ready + " ready");
         boolean core = now[0] && now[1];
-        continueBtn.setAlpha(core ? 1f : 0.35f);
-        continueLabel.setText(core && ready < 4 ? "Continue anyway" : "Continue");
+        continueBtn.setAlpha(permIndex < 3 || core ? 1f : 0.35f);
+        continueLabel.setText(permIndex < 3
+                ? (now[permIndex] ? "Next" : "Skip for now")
+                : core && ready < 4 ? "Continue anyway" : "Continue");
+        // Live check just passed for the shown permission: morph to
+        // check (CheckCircleView), then move to the next decision.
+        boolean justGranted = animate && setupVisible && setupStep == 2
+                && now[permIndex] && !permPrevState[permIndex]
+                && permIndex < 3;
+        System.arraycopy(now, 0, permPrevState, 0, 4);
+        if (justGranted) {
+            final int grantedIndex = permIndex;
+            handler.postDelayed(() -> {
+                if (setupVisible && setupStep == 2
+                        && permIndex == grantedIndex)
+                    showPermIndex(grantedIndex + 1);
+            }, reducedMotion ? 0 : 700);
+        }
     }
 
     private void openSetupPermission(int index) {

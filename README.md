@@ -35,6 +35,9 @@ every apply is verified by reading the values back from the device.
   step that still holds your target. It remembers the sweet step per game,
   uses the full stock GPU ceiling only at the top step, and holds still
   during menus and loading screens instead of chasing ghost frames.
+- **Custom** — press Custom in the quick panel and move the CPU and GPU
+  sliders to the speeds you want, never above Stock. After a restart
+  ColdTune starts in Stock for safety; your Custom speeds stay saved.
 - **Stock** — restores your Portal's original limits and permissions
   exactly as captured.
 
@@ -51,7 +54,7 @@ tap for the panel, drag to move, long-press turns it off). Each
 trigger can be turned on or off in Settings:
 
 - Live temperature, FPS and RAM usage at a glance.
-- All five modes; Auto is shown as 8 step dots, so you can see what it is
+- All six modes; Auto is shown as 8 step dots, so you can see what it is
   doing without reading text.
 - **Fan** control: Quiet, Smart or Sport.
 - **LED Sticks**: 24 colors, full RGB sliders and brightness.
@@ -61,8 +64,9 @@ trigger can be turned on or off in Settings:
 ### FPS
 
 - The FPS meter reads real presentation timestamps from the game's surface.
-- Optional **FPS HUD** overlay: FPS, target, temperature, RAM and the Auto
-  step dots. Toggle it from Settings or directly from the quick panel.
+- Optional small **FPS HUD** overlay: FPS, GPU %, CPU % and temperature;
+  tap it for RAM and Auto. Drag it anywhere; it remembers the place.
+  Toggle it from Settings or directly from the quick panel.
 
 ### Memory tools for the 8 GB Portal
 

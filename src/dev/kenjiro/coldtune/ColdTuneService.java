@@ -165,12 +165,20 @@ public class ColdTuneService extends Service {
 
     @Override public void onCreate() {
         super.onCreate();
+        TuneEngine.installCrashCapture(this);
         running = true;
         // Capture before the heartbeat runnable overwrites it: this
         // timestamp is how revival (same boot, process was killed)
         // is told apart from a reboot (heartbeat predates boot).
         long previousHeartbeatMs = CacheGuard.heartbeatMs(this);
         heartbeatHandler.post(heartbeat);
+        // LED/fan restore on every service start/restart/revival
+        // (code96): saved ColdTune choices reapply themselves;
+        // unowned (never set here) is never overridden. LED is
+        // not a tune, so this runs even when Custom mode falls
+        // back to Stock after a reboot.
+        LedRestore.restoreAsync(this, "service start");
+        FanRestore.restoreAsync(this, "service start");
         restoreModeAfterRevival(previousHeartbeatMs);
         // Survival evidence: if the previous process died while Cache
         // Guard was on, the heartbeat gap + system exit reason land in
@@ -238,13 +246,9 @@ public class ColdTuneService extends Service {
      *  by a verified user Stock selection, so it never resurrects a
      *  mode the user turned off. -1 = Stock/none. */
     private int desiredModeForRevival() {
-        TuneEngine.State st = TuneEngine.loadState(this);
-        if (AutoFps.isEnabled(this) || TuneEngine.AUTO_ID.equals(st.activeModeId)) {
-            return TuneEngine.MODE_AUTO;
-        }
-        int idx = TuneEngine.modeIndex(st.activeModeId);
-        if (idx >= 0 && idx < 3) return idx;
-        return ModeController.lastMode(this);
+        // Central desired-mode logic, incl. Custom crash safety:
+        // Custom from a previous boot falls back to Stock here too.
+        return ModeController.desiredMode(this);
     }
 
     /**
@@ -395,10 +399,12 @@ public class ColdTuneService extends Service {
         if (ACTION_APPLY.equals(action)) {
             int mode = intent.getIntExtra(EXTRA_MODE, -1);
             boolean wait = intent.getBooleanExtra(EXTRA_WAIT_PSERVER, false);
-            if (mode < 0 || mode > 3) mode = TuneEngine.MODE_STOCK;
+            if (mode < 0 || (mode > 3 && mode != TuneEngine.MODE_CUSTOM))
+                mode = TuneEngine.MODE_STOCK;
             // Must call startForeground promptly; title does not claim the
             // mode is active until verification succeeds.
-            int capsMode = mode < 3 ? mode : currentModeFromState();
+            int capsMode = ModeController.isManualMode(mode)
+                    ? mode : currentModeFromState();
             startForegroundWith(capsMode,
                     (mode == TuneEngine.MODE_STOCK
                             ? "Restoring Stock… verifying values and permissions."
@@ -411,7 +417,8 @@ public class ColdTuneService extends Service {
             return START_STICKY;
         }
         int mode = intent != null ? intent.getIntExtra(EXTRA_MODE, -1) : -1;
-        if (mode < 0 || (mode > 2 && mode != TuneEngine.MODE_AUTO)) mode = persistedMode();
+        if (mode < 0 || (mode > 2 && mode != TuneEngine.MODE_AUTO
+                && mode != TuneEngine.MODE_CUSTOM)) mode = persistedMode();
         foregroundMode = mode;
         startForegroundWith(mode, null);
         refreshForeground();
@@ -445,7 +452,8 @@ public class ColdTuneService extends Service {
     private int currentModeFromState() {
         TuneEngine.State s = TuneEngine.loadState(this);
         int idx = TuneEngine.modeIndex(s.activeModeId);
-        return idx >= 0 && idx < 3 ? idx : TuneEngine.MODE_EQUILIBRADO;
+        return ModeController.isManualMode(idx)
+                ? idx : TuneEngine.MODE_EQUILIBRADO;
     }
 
     /** Persisted active mode 0..2, or Stock when none is recorded.
@@ -457,7 +465,7 @@ public class ColdTuneService extends Service {
             return TuneEngine.MODE_AUTO;
         }
         int idx = TuneEngine.modeIndex(id);
-        return idx >= 0 && idx < 3 ? idx : TuneEngine.MODE_STOCK;
+        return ModeController.isManualMode(idx) ? idx : TuneEngine.MODE_STOCK;
     }
 
     private void ensureChannel() {
@@ -486,7 +494,7 @@ public class ColdTuneService extends Service {
         boolean panel = panelSurvival(this);
         boolean shield = MemoryShield.isEnabled(this);
         boolean auto = mode == TuneEngine.MODE_AUTO;
-        boolean modeActive = (mode >= 0 && mode < 3) || auto;
+        boolean modeActive = ModeController.isManualMode(mode) || auto;
         if (title == null) {
             title = auto
                     ? "ColdTune · Auto " + AutoFps.target(this) + " FPS"
@@ -512,14 +520,17 @@ public class ColdTuneService extends Service {
                     + "Restore Stock stops Auto.";
             if (guard) body += " " + CacheGuard.statusShort() + ".";
         } else if (modeActive) {
-            long[] mc = TuneEngine.modeCaps(mode);
+            long[] mc = mode == TuneEngine.MODE_CUSTOM
+                    ? TuneEngine.customCaps(this) : TuneEngine.modeCaps(mode);
             StringBuilder capLine = new StringBuilder();
             for (int i = 0; i < mc.length; i++) {
                 if (i > 0) capLine.append(" / ");
                 capLine.append(String.format(Locale.US, "%.2f", mc[i] / 1_000_000.0));
             }
             body = "Caps " + capLine + " GHz · GPU "
-                    + TuneEngine.modeGpu(mode) / 1_000_000
+                    + (mode == TuneEngine.MODE_CUSTOM
+                            ? TuneEngine.customGpu(this)
+                            : TuneEngine.modeGpu(mode)) / 1_000_000
                     + " MHz. Stays until Stock or restart.";
             if (guard) body += " " + CacheGuard.statusShort() + ".";
         } else if (!guard && panel) {
@@ -630,7 +641,8 @@ public class ColdTuneService extends Service {
         } else {
             AutoFps.stop();
         }
-        if (mode < 3 || mode == TuneEngine.MODE_AUTO || guard || panel || shield) {
+        if (ModeController.isManualMode(mode)
+                || mode == TuneEngine.MODE_AUTO || guard || panel || shield) {
             startForegroundWith(mode, null);
         } else {
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -666,7 +678,7 @@ public class ColdTuneService extends Service {
         // Shed what we can before LMK chooses us: cap the in-memory
         // log and drop the closed panel's view hierarchy. The game
         // keeps its memory; we only shrink ourselves.
-        if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
             synchronized (actionLog) { capActionLogLocked(); }
             QuickPanelService.trimMemory();
             FpsMeter.trimMemory();
@@ -900,7 +912,7 @@ public class ColdTuneService extends Service {
                 new Handler(Looper.getMainLooper()).post(() -> {
                     ModeController.APPLYING.set(false);
                     ModeController.requestTileUpdate(this);
-                    if (r.success && mode < 3) {
+                    if (r.success && ModeController.isManualMode(mode)) {
                         startForegroundWith(mode, null);
                     } else if (r.success) {
                         postResultNotification("ColdTune · Stock restored", ModeController.english(r.message));
@@ -909,7 +921,7 @@ public class ColdTuneService extends Service {
                         postResultNotification("ColdTune · Could not apply "
                                 + ModeController.modeName(mode), ModeController.english(r.message));
                         int real = ModeController.currentRealMode(this);
-                        if (real >= 0 && real < 3) {
+                        if (ModeController.isManualMode(real)) {
                             startForegroundWith(real,
                                     "Could not apply " + ModeController.modeName(mode)
                                             + ": " + ModeController.english(r.message));
@@ -929,7 +941,7 @@ public class ColdTuneService extends Service {
                             "Something failed (" + e.getClass().getSimpleName()
                                     + "). Nothing changed; open ColdTune to check.");
                     int real = ModeController.currentRealMode(this);
-                    if (real >= 0 && real < 3) {
+                    if (ModeController.isManualMode(real)) {
                         startForegroundWith(real, null);
                     } else {
                         refreshForeground();

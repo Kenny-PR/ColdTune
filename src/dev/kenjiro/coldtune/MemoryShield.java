@@ -116,6 +116,19 @@ final class MemoryShield {
     static boolean available(Context ctx) {
         Boolean cached = gateCache;
         if (cached != null) return cached;
+        if (android.os.Looper.myLooper()
+                == android.os.Looper.getMainLooper()) {
+            // ANR fix (code87): gateFailure spawns getprop per
+            // property. Main-thread row refreshes must not pay
+            // that; warm the cache in the background and answer
+            // provisionally. The root script re-checks every
+            // gate value before any write, so a provisional
+            // "available" can never apply on a wrong device.
+            final Context app = ctx.getApplicationContext();
+            new Thread(() -> available(app), "coldtune-shield-gate")
+                    .start();
+            return true;
+        }
         String reason = gateFailure(ctx);
         gateReasonCache = reason;
         gateCache = reason.isEmpty();
@@ -223,9 +236,12 @@ final class MemoryShield {
                 .putBoolean(KEY_OWNED, true)
                 .putString(KEY_STATE, turningOn ? "applying" : "restoring")
                 .commit();
-        writeStateFile(app);
-        writeCandidates(app);
         new Thread(() -> {
+            // ANR fix (code87): candidate list is a PackageManager
+            // scan of every installed app; it used to run on the
+            // caller's thread (main, from app resume reconcile).
+            writeStateFile(app);
+            writeCandidates(app);
             Result r;
             try {
                 r = runScript(app, action);
@@ -583,7 +599,15 @@ final class MemoryShield {
         return "actions=" + count + " last=from-watchdog-log: " + last;
     }
 
-    static synchronized void appendLog(Context ctx, String text) {
+    /** Async: log file IO never blocks the caller (panel toggle
+     *  and app-resume reconcile call this on the main thread). */
+    static void appendLog(Context ctx, String text) {
+        final Context app = ctx.getApplicationContext();
+        new Thread(() -> appendLogSync(app, text),
+                "coldtune-append-log").start();
+    }
+
+    private static synchronized void appendLogSync(Context ctx, String text) {
         try {
             String prev = TuneEngine.loadActionLog(ctx);
             StringBuilder sb = new StringBuilder();

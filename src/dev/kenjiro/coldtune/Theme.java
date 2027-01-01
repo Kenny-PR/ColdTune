@@ -49,12 +49,16 @@ final class Theme {
         index = clampIndex(ui.getInt("theme", 0));
         matchLed = ui.getBoolean("themeMatchLed", false);
         cur = PALETTES[index].clone();
-        if (matchLed) {
+        if (matchLed && LedRestore.hasOwned(ctx)) {
             SharedPreferences prefs = ctx.getSharedPreferences("coldtune_prefs",
                     Context.MODE_PRIVATE);
             int r = prefs.getInt("ledR", 74);
             int g = prefs.getInt("ledG", 222);
             int b = prefs.getInt("ledB", 128);
+            // LED off (black or brightness 0) keeps theme accent.
+            if (prefs.getInt("ledBrightness", 100) == 0) {
+                r = 0; g = 0; b = 0;
+            }
             // LED off (black) keeps the theme accent; anything else is
             // clamped so a pale/dark stick color stays readable on navy.
             if (r + g + b > 24) {

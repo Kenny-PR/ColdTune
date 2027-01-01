@@ -71,7 +71,7 @@ final class RevivalWatchdog {
     static final String LOG_NAME = "revival-watchdog.log";
     /** Bump when the script text changes; the running script exits
      *  when the enabled file carries a different version. */
-    private static final String VERSION = "watchdog-v7";
+    private static final String VERSION = "watchdog-v8";
 
     /** Launch transacts are throttled: the script dedupes itself,
      *  but there is no reason to spawn shells constantly. Forced
@@ -318,7 +318,7 @@ final class RevivalWatchdog {
             SVC='dev.kenjiro.coldtune/.ColdTuneService'
             ACTION='dev.kenjiro.coldtune.GUARD'
             OPEN_ACTION='dev.kenjiro.coldtune.OPEN_PANEL'
-            VERSION='watchdog-v7'
+            VERSION='watchdog-v8'
             HEARTBEAT="$DIR/revival-heartbeat"
             ENABLED="$DIR/revival-watchdog.enabled"
             STOPFILE="$DIR/revival-watchdog.stop"
@@ -648,22 +648,28 @@ final class RevivalWatchdog {
               fi
               if [ $((rnow - last_root_drop)) -lt 20 ]; then return; fi
               if [ $((rnow - $(shared_last_drop))) -lt 20 ]; then return; fi
-              free_kb=0; cached_kb=0
+              # MemAvailable-gated (2026-12-29 force-close log: free
+              # 107 MB but cached 2257 MB = ~2.3 GB available, no
+              # pressure; old MemFree rule dropped 1.7 GB of clean
+              # cache in normal use, forcing re-reads/stutter).
+              free_kb=0; cached_kb=0; avail_kb=0
               while read -r mk mv mrest; do
                 case "$mk" in
+                  MemAvailable:) avail_kb=$mv ;;
                   MemFree:) free_kb=$mv ;;
                   Cached:) cached_kb=$mv; break ;;
                 esac
               done < /proc/meminfo
               case "$free_kb" in ''|*[!0-9]*) free_kb=0 ;; esac
               case "$cached_kb" in ''|*[!0-9]*) cached_kb=0 ;; esac
+              case "$avail_kb" in ''|*[!0-9]*) avail_kb=0 ;; esac
               fire=0
-              if [ "$free_kb" -lt 163840 ] && [ "$cached_kb" -gt 262144 ]; then fire=1; fi
-              if [ "$free_kb" -lt 98304 ] && [ "$cached_kb" -gt 131072 ]; then fire=1; fi
+              if [ "$avail_kb" -gt 0 ] && [ "$avail_kb" -lt 393216 ] && [ "$cached_kb" -gt 262144 ]; then fire=1; fi
+              if [ "$avail_kb" -gt 0 ] && [ "$avail_kb" -lt 262144 ] && [ "$cached_kb" -gt 131072 ]; then fire=1; fi
               if [ "$fire" -eq 0 ]; then return; fi
               last_root_drop=$rnow
               mark_shared_drop root-cache-guard
-              log "root cache guard: free=$((free_kb / 1024))MB cached=$((cached_kb / 1024))MB while app dead/stale; dropping clean file cache"
+              log "root cache guard: avail=$((avail_kb / 1024))MB free=$((free_kb / 1024))MB cached=$((cached_kb / 1024))MB while app dead/stale; dropping clean file cache"
               echo 1 > /proc/sys/vm/drop_caches 2>/dev/null
               free2_kb=0; cached2_kb=0
               while read -r mk mv mrest; do
@@ -826,6 +832,7 @@ final class RevivalWatchdog {
 
             last_revive=0
             attempts=0
+            proc_zero=0
             loop_count=0
             while true; do
               loop_count=$((loop_count + 1))
@@ -886,8 +893,13 @@ final class RevivalWatchdog {
               proc_alive && proc=1
               shield_watcher "$now" "$enabled"
               root_cache_guard "$now" "$proc" "$age" "$enabled"
+              if [ "$proc" -eq 0 ]; then proc_zero=$((proc_zero + 1)); else proc_zero=0; fi
               dead=0
               why=''
+              if [ "$proc" -eq 0 ] && [ "$proc_zero" -ge 2 ]; then
+                dead=1
+                why="process gone on $proc_zero checks, heartbeat ${age}s old"
+              fi
               if [ "$age" -ge 0 ] && [ "$proc" -eq 0 ] && [ "$age" -gt 3 ]; then
                 dead=1
                 why="process gone, heartbeat ${age}s old"

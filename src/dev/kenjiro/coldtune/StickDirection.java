@@ -38,12 +38,19 @@ final class StickDirection {
         final boolean step;       // caller should move focus
         final String reason;      // latch decision for INPUT log
         final float magnitude;    // chosen axis magnitude
+        final boolean repeat;     // hold-repeat step, not first push
 
         Result(int direction, boolean step, String reason, float magnitude) {
+            this(direction, step, reason, magnitude, false);
+        }
+
+        Result(int direction, boolean step, String reason,
+               float magnitude, boolean repeat) {
             this.direction = direction;
             this.step = step;
             this.reason = reason;
             this.magnitude = magnitude;
+            this.repeat = repeat;
         }
     }
 
@@ -121,7 +128,75 @@ final class StickDirection {
                     hadLatch ? "neutral-reset" : "neutral", 0f);
         }
 
-        Result c = choose(x, y, z, rz, hatX, hatY);
+        return evaluate(choose(x, y, z, rz, hatX, hatY),
+                nowMs, allowStep, false);
+    }
+
+    /** Candidate for a 2D grid: dominant axis, same deadzone both. */
+    private static Result candidateGrid(float x, float y) {
+        float ax = Math.abs(x), ay = Math.abs(y);
+        float mag = Math.max(ax, ay);
+        if (mag < DEADZONE) return new Result(0, false, "candidate", 0f);
+        if (ax >= ay) {
+            return new Result(x > 0 ? View.FOCUS_RIGHT : View.FOCUS_LEFT,
+                    false, "candidate", ax);
+        }
+        return new Result(y > 0 ? View.FOCUS_DOWN : View.FOCUS_UP,
+                false, "candidate", ay);
+    }
+
+    private Result chooseGrid(float x, float y, float z, float rz,
+                              float hatX, float hatY) {
+        if (hatY <= -0.5f)
+            return new Result(View.FOCUS_UP, false, "candidate", 1f);
+        if (hatY >= 0.5f)
+            return new Result(View.FOCUS_DOWN, false, "candidate", 1f);
+        if (hatX <= -0.5f)
+            return new Result(View.FOCUS_LEFT, false, "candidate", 1f);
+        if (hatX >= 0.5f)
+            return new Result(View.FOCUS_RIGHT, false, "candidate", 1f);
+        Result left = candidateGrid(x, y);
+        Result right = candidateGrid(z, rz);
+        if (right.direction != 0
+                && (left.direction == 0
+                        || right.magnitude > left.magnitude)) {
+            return right;
+        }
+        return left;
+    }
+
+    /**
+     * 2D variant for the quick panel grid (code91). The vertical
+     * list rules above made panel left/right nearly impossible
+     * (pure horizontal needed |x| > 0.90 with |y| < 0.35, and any
+     * diagonal became up/down). Here the dominant axis wins with
+     * the same 0.35 deadzone on both axes, and the latch is
+     * stricter: ANY different direction inside one push is held
+     * until neutral, or a clear push (> 0.75) after 300 ms, so a
+     * diagonal roll cannot step right then down. Same-direction
+     * hold repeat stays 350 ms then every 220 ms.
+     */
+    Result processGrid(float x, float y, float z, float rz,
+                       float hatX, float hatY, long nowMs,
+                       boolean allowStep) {
+        boolean neutral = Math.abs(x) < NEUTRAL
+                && Math.abs(y) < NEUTRAL
+                && Math.abs(z) < NEUTRAL
+                && Math.abs(rz) < NEUTRAL
+                && hatX == 0f && hatY == 0f;
+        if (neutral) {
+            boolean hadLatch = latchDirection != 0;
+            latchDirection = 0;
+            repeatCount = 0;
+            return new Result(0, false,
+                    hadLatch ? "neutral-reset" : "neutral", 0f);
+        }
+        return evaluate(chooseGrid(x, y, z, rz, hatX, hatY),
+                nowMs, allowStep, true);
+    }
+
+    private Result evaluate(Result c, long nowMs,
+                            boolean allowStep, boolean grid) {
         if (c.direction == 0) {
             return new Result(0, false,
                     latchDirection != 0
@@ -145,19 +220,19 @@ final class StickDirection {
                     return blocked(c, "blocked-transition-trap");
                 commit(c.direction, nowMs, true);
                 return new Result(c.direction, true, "repeat-step",
-                        c.magnitude);
+                        c.magnitude, true);
             }
             return blocked(c, "repeat-held");
         }
 
-        if (stepSign(c.direction) == stepSign(latchDirection)) {
+        if (!grid && stepSign(c.direction) == stepSign(latchDirection)) {
             // Same step, different axis: an axis flip inside one
             // push never steps.
             return blocked(c, "axis-flip-held");
         }
 
-        // Opposite step: only a clear push after 300 ms, or a
-        // neutral return (handled above), can reverse.
+        // Different direction: only a clear push after 300 ms, or
+        // a neutral return (handled above), can change direction.
         if (c.magnitude > CLEAR_OPPOSITE
                 && nowMs - lastStepMs >= OPPOSITE_CLEAR_MS) {
             if (!allowStep) return blocked(c, "blocked-transition-trap");

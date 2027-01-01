@@ -4,6 +4,34 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.3 (stable)
+
+versionCode: 121
+
+Hi everyone. This update makes the quick panel nicer, adds Custom mode, and fixes two big problems: GPU stuck at low speed, and FPS showing the wrong number in some games.
+
+What's new
+
+- **Helper script:** ColdTune still has a small script that runs outside the app. If Android closes ColdTune while you play, the script opens ColdTune again in a few seconds and puts back the mode you picked. The FPS number also comes back if you had it on.
+- Fixed: GPU stuck at 124 MHz. Sometimes the Portal locked the GPU at its slowest speed, even in a game. ColdTune now sees that lock and removes it, so the GPU can go back up to your mode limit. It will not remove the lock if the device is too hot.
+- Fixed: FPS number in DroidDeck and other games. The meter could grab the menu speed and show 90 FPS when the game was really at 20. Now it checks again by itself and finds the real game FPS. No need to turn the HUD off and on.
+- New: Custom mode. Press Custom in the quick panel and move the CPU and GPU sliders to the speeds you want. You cannot go above Stock. If the device restarts, ColdTune starts in Stock for safety, and your Custom speeds stay saved.
+- New small FPS HUD. It shows FPS, GPU %, CPU %, and temperature. Tap it and it also shows RAM and Auto for a few seconds. You can drag it anywhere on the screen, and it remembers the place.
+- The quick panel and app look smoother now, with new animations. You can turn animations off in Settings.
+- CPU and GPU bars now show live speed and your limit, so you can see what the mode is doing.
+- Fan and LED colors come back by themselves if Android closes ColdTune. You do not need to pick your color again.
+- Fixed a freeze when opening the app or quick panel in heavy games.
+- Your picked mode now stays your mode. If Android closes ColdTune and it comes back, it puts back the mode you picked, with the exact speeds you picked.
+
+Please read this
+
+
+ColdTune is made for the AYN Odin2 Portal only. It may open on other devices, but I have not tested them, so I cannot say they work.
+
+If something looks wrong, go to Settings > App > Save log file, and send me the .log file.
+
+Created by Kenny-PR. Not affiliated with AYN.
+
 ## Changelog — v1.0.2 (stable)
 
 versionCode: 85

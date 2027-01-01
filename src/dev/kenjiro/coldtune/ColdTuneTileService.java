@@ -10,7 +10,7 @@ import android.widget.Toast;
 
 /**
  * Quick Settings tile: tap cycles Cold → Balanced → Performance →
- * Stock → Cold…, applied directly (no confirmation, per Kenjiro).
+ * Custom → Stock → Cold…, applied directly (no confirmation, per Kenjiro).
  * The apply itself runs in ColdTuneService (foreground), so the 5 s
  * readback verification survives the QS panel closing; this tile only
  * shows "Applying…" transiently and then the verified real mode.
@@ -49,8 +49,11 @@ public class ColdTuneTileService extends TileService {
             openApp();
             return;
         }
+        // Cold -> Balanced -> Performance -> Custom -> Stock.
         int next = current == TuneEngine.MODE_AUTO ? TuneEngine.MODE_STOCK
-                : (current + 1) % 4; // Auto -> Stock; else Cold->Balanced->Performance->Stock
+                : current == TuneEngine.MODE_CUSTOM ? TuneEngine.MODE_STOCK
+                : current == TuneEngine.MODE_RENDIMIENTO ? TuneEngine.MODE_CUSTOM
+                : (current + 1) % 4;
         updateTile("Applying…");
         try {
             ColdTuneService.applyMode(this, next, false);
