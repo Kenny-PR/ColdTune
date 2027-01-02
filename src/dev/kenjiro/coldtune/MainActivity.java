@@ -49,6 +49,7 @@ import android.view.ViewGroup;
 import android.view.animation.PathInterpolator;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -120,6 +121,14 @@ public class MainActivity extends Activity {
     private TextView customSubView;
     private TextView autoTargetValue;
     private ShineButton applyBtn;
+    private LinearLayout mainNpuCard;
+    private TextView mainNpuState;
+    private Icons.IconView mainNpuDot;
+    private TextView batteryTitle;
+    private TextView batterySub;
+    private TextView wattsText;
+    private TextView ramText;
+    private BarView ramBar;
     private LinearLayout settingsSheet;  // gear settings panel
     private LinearLayout themeSheet;     // theme picker sheet
     private LinearLayout aboutSheet;     // premium About sheet
@@ -127,6 +136,16 @@ public class MainActivity extends Activity {
     private LinearLayout shieldSheet;    // Memory Shield warning sheet
     private Button shieldConfirmBtn;
     private Button shieldCancelBtn;
+    private LinearLayout npuSheet;       // NPU warning sheet (mockup)
+    private Button npuConfirmBtn;
+    private Button npuCancelBtn;
+    private Button npuTurnOnBtn;
+    private TextView npuStatusPill;
+    private TextView npuFirmwareValue;
+    private TextView npuResultText;
+    private TextView npuCreditView;
+    private TextView npuCredit2View;
+    private TextView npuWarningBody;
     private LinearLayout shieldRow;
     private TextView shieldToggleValue;
     private TextView shieldRowSubtitle;
@@ -141,7 +160,7 @@ public class MainActivity extends Activity {
     private Updater.Release pendingRelease;
     private boolean updateBusy;
     private GaugeView aboutGauge;
-    private Button aboutCloseBtn;
+    private LinearLayout aboutCloseBtn; // top-right X (code125)
     private final LinearLayout[] themeCards = new LinearLayout[5];
     // Animations test (code88): live mini-panel theme preview.
     private LinearLayout themePreview;
@@ -181,9 +200,18 @@ public class MainActivity extends Activity {
     private TextView fpsHudToggleValue;
     private TextView quickToggleValue;
     private TextView quickRowSubtitle;
-    private TextView m1m2ToggleValue;
+    // Trigger mapping cards (code132): visual order M1 only,
+    // M2 only, M1 + M2, Off.
+    private final LinearLayout[] triggerMapCards = new LinearLayout[4];
+    private final TextView[] triggerMapTitles = new TextView[4];
+    private final TextView[] triggerMapDefaults = new TextView[4];
+    private final Icons.IconView[] triggerMapChecks = new Icons.IconView[4];
     private TextView sticksToggleValue;
     private TextView floatingToggleValue;
+    private FrameLayout sticksSwitchTrack;
+    private View sticksSwitchKnob;
+    private FrameLayout floatingSwitchTrack;
+    private View floatingSwitchKnob;
     private Icons.IconView overlayRowValue;
     private Icons.IconView accessRowValue;
     private boolean animationsPref = true;
@@ -247,6 +275,7 @@ public class MainActivity extends Activity {
             updateChips();
             updateBars(false); // permanent left live feed, foreground only
             if (tickCount % 4 == 0 && !busy) refreshDetection(false);
+            if (tickCount % 4 == 0) refreshNpuRow();
             if (tickCount % 4 == 0 && sheetOpen) {
                 refreshCacheGuardRow();
                 refreshShieldRow();
@@ -330,7 +359,7 @@ public class MainActivity extends Activity {
         View p = v;
         while (p != null) {
             if (p == settingsSheet || p == themeSheet || p == aboutSheet
-                    || p == updateSheet || p == shieldSheet) return true;
+                    || p == updateSheet || p == shieldSheet || p == npuSheet) return true;
             android.view.ViewParent parent = p.getParent();
             p = parent instanceof View ? (View) parent : null;
         }
@@ -384,10 +413,35 @@ public class MainActivity extends Activity {
         if (current == null || !current.isShown()) {
             current = modeRows[selectedMode];
         }
-        View target = current != null ? current.focusSearch(direction) : null;
-        if (target == null || target == current || !target.isShown()
-                || isInSheet(target) || isInSetup(target)) {
-            target = current;
+        // Explicit dashboard graph (code127): gear, 2x3 mode grid,
+        // NPU card. No geometric search, no blank/dead stops.
+        int[] order = {0, 1, 2, TuneEngine.MODE_AUTO,
+                TuneEngine.MODE_CUSTOM, TuneEngine.MODE_STOCK};
+        View target = current;
+        if (current == gearBtn) {
+            if (direction == View.FOCUS_DOWN
+                    || direction == View.FOCUS_RIGHT)
+                target = modeRows[order[0]];
+        } else if (current == mainNpuCard) {
+            if (direction == View.FOCUS_UP)
+                target = modeRows[TuneEngine.MODE_CUSTOM];
+        } else {
+            int idx = -1;
+            for (int i = 0; i < order.length; i++)
+                if (modeRows[order[i]] == current) idx = i;
+            if (idx >= 0) {
+                int row = idx / 2, col = idx % 2;
+                if (direction == View.FOCUS_LEFT)
+                    target = col == 1 ? modeRows[order[idx - 1]] : gearBtn;
+                else if (direction == View.FOCUS_RIGHT)
+                    target = col == 0 ? modeRows[order[idx + 1]] : current;
+                else if (direction == View.FOCUS_UP)
+                    target = row == 0 ? gearBtn
+                            : modeRows[order[idx - 2]];
+                else if (direction == View.FOCUS_DOWN)
+                    target = row == 2 ? mainNpuCard
+                            : modeRows[order[idx + 2]];
+            }
         }
         if (target == null) return;
         selectedMainView = target;
@@ -423,6 +477,7 @@ public class MainActivity extends Activity {
         if (activeSheet == aboutSheet) return aboutCloseBtn;
         if (activeSheet == updateSheet) return updateActionBtn;
         if (activeSheet == shieldSheet) return shieldCancelBtn;
+        if (activeSheet == npuSheet) return npuConfirmBtn;
         if (activeSheet == settingsSheet) return settingsLandingFocus(settingsGroup);
         return settingsCloseBtn;
     }
@@ -582,6 +637,7 @@ public class MainActivity extends Activity {
         if (activeSheet == aboutSheet) return "about";
         if (activeSheet == updateSheet) return "updates";
         if (activeSheet == shieldSheet) return "shield-warning";
+        if (activeSheet == npuSheet) return "npu-warning";
         return sheetOpen || sheetAnimating ? "sheet-unknown" : "main";
     }
 
@@ -1062,8 +1118,6 @@ public class MainActivity extends Activity {
     static class BarView extends View {
         float fillFrac = 0f;
         float capFrac = 1f;
-        int colorStart = Theme.accent();
-        int colorEnd = Theme.accent2();
         private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint cap = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -1077,8 +1131,18 @@ public class MainActivity extends Activity {
             float r = h / 2f;
             canvas.drawRoundRect(0, 0, w, h, r, r, track);
             float fw = Math.max(h, w * Math.min(1f, Math.max(0f, fillFrac)));
-            fill.setShader(new LinearGradient(0, 0, Math.max(fw, 1f), 0,
-                    colorStart, colorEnd, Shader.TileMode.CLAMP));
+            // Style 3 cool-to-heat: gradient is mapped to the white
+            // limit line, so heat colors only appear near the cap.
+            float capX = Math.max(1f, w * Math.min(1f,
+                    Math.max(0.05f, capFrac)));
+            fill.setShader(new LinearGradient(0, 0, capX, 0,
+                    new int[]{Color.rgb(34, 211, 238),
+                            Color.rgb(74, 222, 128),
+                            Color.rgb(250, 204, 21),
+                            Color.rgb(251, 146, 60),
+                            Color.rgb(244, 63, 94)},
+                    new float[]{0f, 0.55f, 0.80f, 0.93f, 1f},
+                    Shader.TileMode.CLAMP));
             canvas.drawRoundRect(0, 0, fw, h, r, r, fill);
             float cx = w * Math.min(1f, Math.max(0f, capFrac));
             cap.setStrokeWidth(Math.max(3f, h * 0.24f));
@@ -1177,19 +1241,39 @@ public class MainActivity extends Activity {
 
         LinearLayout content = new LinearLayout(this);
         mainContent = content;
-        content.setOrientation(LinearLayout.HORIZONTAL);
-        content.setPadding(dp(26), dp(18), dp(26), dp(16));
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(26), dp(14), dp(26), dp(14));
         content.setClipChildren(false);
         content.setClipToPadding(false);
         root.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        content.addView(buildLeftColumn(), new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f));
+        content.addView(buildDashboardHeader(),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.HORIZONTAL);
+        body.setClipChildren(false);
+        body.setClipToPadding(false);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        bodyLp.topMargin = dp(10);
+        content.addView(body, bodyLp);
+        body.addView(buildLeftColumn(), new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 0.252f));
+        LinearLayout.LayoutParams midLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 0.341f);
+        midLp.leftMargin = dp(14);
+        body.addView(buildMiddleColumn(), midLp);
         LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-        rightLp.leftMargin = dp(26);
-        content.addView(buildRightColumn(), rightLp);
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 0.407f);
+        rightLp.leftMargin = dp(14);
+        body.addView(buildRightColumn(), rightLp);
+        // Apply state object kept off-screen: C2 has no Apply
+        // button, tapping a mode card applies it directly.
+        applyBtn = new ShineButton(this);
+        stylePillButton(applyBtn, 16);
+        makeFocusable(applyBtn, 28f);
+        applyBtn.setOnClickListener(v -> applySelectedDirect());
 
         // Scrim behind the Settings sheet: tapping anywhere outside the
         // sheet closes it (morph back to the gear). Not focusable, so
@@ -1225,9 +1309,9 @@ public class MainActivity extends Activity {
         root.addView(themeSheet, themeLp);
 
         buildAboutSheet();
-        FrameLayout.LayoutParams aboutLp = new FrameLayout.LayoutParams(dp(740),
+        FrameLayout.LayoutParams aboutLp = new FrameLayout.LayoutParams(dp(850),
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        aboutLp.topMargin = dp(14);
+        aboutLp.topMargin = dp(8);
         aboutSheet.setVisibility(View.INVISIBLE);
         root.addView(aboutSheet, aboutLp);
 
@@ -1244,6 +1328,13 @@ public class MainActivity extends Activity {
         shieldLp.topMargin = dp(14);
         shieldSheet.setVisibility(View.INVISIBLE);
         root.addView(shieldSheet, shieldLp);
+
+        buildNpuSheet();
+        FrameLayout.LayoutParams npuLp = new FrameLayout.LayoutParams(dp(640),
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        npuLp.topMargin = dp(14);
+        npuSheet.setVisibility(View.INVISIBLE);
+        root.addView(npuSheet, npuLp);
 
         buildSetupOverlay();
         root.addView(setupOverlay, new FrameLayout.LayoutParams(
@@ -1274,6 +1365,7 @@ public class MainActivity extends Activity {
                 handleStickMotion(event, "root"));
         setContentView(root);
         refreshDetection(true);
+        refreshNpuRow();
         updateChips();
         updateBars(true);
         refreshRows(false);
@@ -1308,16 +1400,40 @@ public class MainActivity extends Activity {
         }
     }
 
-    private LinearLayout buildLeftColumn() {
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView logo = text("ColdTune", 21, Theme.text(), true);
-        top.addView(logo, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+    private FrameLayout buildDashboardHeader() {
+        FrameLayout header = new FrameLayout(this);
+        header.setClipChildren(false);
+        header.setClipToPadding(false);
+        // Actual round homescreen logo left of the name (code134
+        // mockup). Display only: never a focus/nav stop.
+        LinearLayout brand = new LinearLayout(this);
+        brand.setOrientation(LinearLayout.HORIZONTAL);
+        brand.setGravity(Gravity.CENTER_VERTICAL);
+        brand.setFocusable(false);
+        brand.setClickable(false);
+        ImageView logoMark = new ImageView(this);
+        int logoId = getResources().getIdentifier(
+                "coldtune_logo", "drawable", getPackageName());
+        if (logoId != 0) logoMark.setImageResource(logoId);
+        logoMark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logoMark.setFocusable(false);
+        logoMark.setClickable(false);
+        logoMark.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        brand.addView(logoMark, new LinearLayout.LayoutParams(dp(38), dp(38)));
+        TextView logo = text("ColdTune", 25, Theme.text(), true);
+        logo.setFocusable(false);
+        logo.setClickable(false);
+        LinearLayout.LayoutParams logoTextLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        logoTextLp.leftMargin = dp(10);
+        brand.addView(logo, logoTextLp);
+        FrameLayout.LayoutParams logoLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.START | Gravity.CENTER_VERTICAL);
+        header.addView(brand, logoLp);
         FrameLayout gear = new FrameLayout(this);
         gear.setContentDescription("Settings");
         gear.setBackground(glass(24, Theme.withAlpha(Theme.accent(), 90), 1f,
@@ -1329,80 +1445,108 @@ public class MainActivity extends Activity {
         makeFocusable(gear, 24f);
         gear.setOnClickListener(v -> openSettingsFromGear());
         gearBtn = gear;
-        top.addView(gear, new LinearLayout.LayoutParams(dp(46), dp(46)));
-        left.addView(top, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        header.addView(gear, new FrameLayout.LayoutParams(dp(46), dp(46),
+                Gravity.CENTER));
+        // Status/errors only, plain text right of the gear.
+        statusLine = text("", 12, Theme.accent(), true);
+        statusLine.setSingleLine(false);
+        statusLine.setMaxLines(2);
+        statusLine.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        FrameLayout.LayoutParams statusLp = new FrameLayout.LayoutParams(
+                dp(330), ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.END | Gravity.CENTER_VERTICAL);
+        header.addView(statusLine, statusLp);
+        return header;
+    }
 
-        feedCard = buildFeedCard();
-        LinearLayout.LayoutParams feedLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        feedLp.topMargin = dp(12);
-        left.addView(feedCard, feedLp);
+    private GradientDrawable dashCard() {
+        return glass(18, Theme.withAlpha(Theme.accent(), 90), 1f,
+                Theme.withAlpha(Theme.card(), 215),
+                Theme.withAlpha(Theme.bgBottom(), 200));
+    }
 
-        LinearLayout chipRow = new LinearLayout(this);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        chipRow.setGravity(Gravity.CENTER_VERTICAL);
-        // Number inside the arc (code98), same reading as panel.
+    private LinearLayout buildLeftColumn() {
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout tempCard = new LinearLayout(this);
+        tempCard.setOrientation(LinearLayout.VERTICAL);
+        tempCard.setGravity(Gravity.CENTER);
+        tempCard.setBackground(dashCard());
         mainTempArc = new Icons.TempArcView(this, Theme.accent(),
                 Theme.muted());
         mainTempArc.setArcText(Theme.text(), "CPU °C");
-        LinearLayout.LayoutParams mainArcLp =
-                new LinearLayout.LayoutParams(dp(52), dp(52));
-        mainArcLp.rightMargin = dp(8);
-        chipRow.addView(mainTempArc, mainArcLp);
-        LinearLayout.LayoutParams chipRowLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        chipRowLp.topMargin = dp(12);
-        chipRowLp.bottomMargin = dp(8);
-        for (int i = 0; i < 3; i++) {
-            chips[i] = text("—", 14, Theme.text(), true);
-            chips[i].setBackground(glass(99, Color.argb(72, 255, 255, 255), 1f,
-                    Color.argb(46, 255, 255, 255), Color.argb(20, 255, 255, 255)));
-            chips[i].setPadding(dp(14), dp(8), dp(14), dp(8));
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) clp.leftMargin = dp(8);
-            chipRow.addView(chips[i], clp);
-        }
-        left.addView(chipRow, chipRowLp);
-        chips[1].setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
-        // Temp number lives inside the arc now; chip would repeat it.
-        chips[0].setVisibility(View.GONE);
+        tempCard.addView(mainTempArc,
+                new LinearLayout.LayoutParams(dp(152), dp(152)));
+        wattsText = text("— W", 27, Theme.accent(), true);
+        wattsText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams wattsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        wattsLp.topMargin = dp(18);
+        tempCard.addView(wattsText, wattsLp);
+        wattsText.setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
+        left.addView(tempCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        left.addView(text("No root · Only lowers limits", 12, Theme.muted(), false),
-                new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
+        LinearLayout batteryCard = new LinearLayout(this);
+        batteryCard.setOrientation(LinearLayout.VERTICAL);
+        batteryCard.setGravity(Gravity.CENTER);
+        batteryCard.setBackground(dashCard());
+        batteryTitle = text("— battery", 19, Theme.text(), true);
+        batteryTitle.setGravity(Gravity.CENTER);
+        batteryCard.addView(batteryTitle);
+        batterySub = text("", 13, Theme.muted(), false);
+        batterySub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(7);
+        batteryCard.addView(batterySub, subLp);
+        LinearLayout.LayoutParams battLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(88));
+        battLp.topMargin = dp(12);
+        left.addView(batteryCard, battLp);
         return left;
+    }
+
+    private LinearLayout buildMiddleColumn() {
+        LinearLayout mid = new LinearLayout(this);
+        mid.setOrientation(LinearLayout.VERTICAL);
+        feedCard = buildFeedCard();
+        mid.addView(feedCard, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        LinearLayout ramCard = new LinearLayout(this);
+        ramCard.setOrientation(LinearLayout.VERTICAL);
+        ramCard.setGravity(Gravity.CENTER_VERTICAL);
+        ramCard.setPadding(dp(22), dp(12), dp(22), dp(12));
+        ramCard.setBackground(dashCard());
+        ramText = text("RAM —%", 19, Theme.text(), true);
+        ramCard.addView(ramText);
+        ramBar = new BarView(this);
+        ramBar.capFrac = 1f;
+        LinearLayout.LayoutParams ramBarLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(12));
+        ramBarLp.topMargin = dp(14);
+        ramCard.addView(ramBar, ramBarLp);
+        LinearLayout.LayoutParams ramLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(88));
+        ramLp.topMargin = dp(12);
+        mid.addView(ramCard, ramLp);
+        return mid;
     }
 
     private LinearLayout buildRightColumn() {
         LinearLayout right = new LinearLayout(this);
         right.setOrientation(LinearLayout.VERTICAL);
-        right.setGravity(Gravity.CENTER_VERTICAL);
-        // Horizontal inset so the selected row's scale + glow + focus ring
-        // fit inside the column instead of clipping on both sides.
-        right.setPadding(dp(10), 0, dp(10), 0);
         right.setClipChildren(false);
         right.setClipToPadding(false);
-
-        // No ACTIVE MODE line (Kenjiro photo code94): the check +
-        // selected row already name the active mode. Status below
-        // is only for applying / restoring / errors / notices.
-        statusLine = text("", 13, Theme.accent(), true);
-        statusLine.setSingleLine(false);
-        statusLine.setMaxLines(2);
-        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(30));
-        statusLp.bottomMargin = dp(6);
-        right.addView(statusLine, statusLp);
-
         int[] order = {0, 1, 2, TuneEngine.MODE_AUTO,
                 TuneEngine.MODE_CUSTOM, TuneEngine.MODE_STOCK};
-        // Gliding pill behind the rows, same motion as panel.
         mainModeStack = new FrameLayout(this);
         mainModeStack.setClipChildren(false);
         mainModeStack.setClipToPadding(false);
         mainModePill = new View(this);
-        mainModePill.setBackground(glass(32,
+        mainModePill.setBackground(glass(16,
                 Theme.withAlpha(Theme.accent(), 230), 1.6f,
                 Theme.withAlpha(Theme.accent(), 64),
                 Theme.withAlpha(Theme.accent2(), 40)));
@@ -1417,26 +1561,87 @@ public class MainActivity extends Activity {
         mainModeCol.setClipToPadding(false);
         mainModeStack.addView(mainModeCol, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        for (int i = 0; i < order.length; i++) {
-            LinearLayout row = buildModeRow(order[i]);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(54));
-            if (i > 0) lp.topMargin = dp(5);
-            mainModeCol.addView(row, lp);
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        for (int r = 0; r < 3; r++) {
+            LinearLayout rowLine = new LinearLayout(this);
+            rowLine.setOrientation(LinearLayout.HORIZONTAL);
+            rowLine.setClipChildren(false);
+            rowLine.setClipToPadding(false);
+            for (int c = 0; c < 2; c++) {
+                LinearLayout card = buildModeRow(order[r * 2 + c]);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (c == 1) lp.leftMargin = dp(12);
+                rowLine.addView(card, lp);
+            }
+            LinearLayout.LayoutParams lineLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            if (r > 0) lineLp.topMargin = dp(12);
+            mainModeCol.addView(rowLine, lineLp);
         }
         right.addView(mainModeStack, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        applyBtn = new ShineButton(this);
-        stylePillButton(applyBtn, 16);
-        makeFocusable(applyBtn, 28f);
-        applyBtn.setOnClickListener(v -> applySelectedDirect());
-        LinearLayout.LayoutParams applyLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        applyLp.topMargin = dp(8);
-        right.addView(applyBtn, applyLp);
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        mainNpuCard = new LinearLayout(this);
+        mainNpuCard.setOrientation(LinearLayout.HORIZONTAL);
+        mainNpuCard.setGravity(Gravity.CENTER_VERTICAL);
+        mainNpuCard.setPadding(dp(22), dp(10), dp(22), dp(10));
+        mainNpuCard.setBackground(glass(18,
+                Theme.withAlpha(Theme.accent(), 110), 1f,
+                Color.argb(46, 255, 255, 255),
+                Color.argb(20, 255, 255, 255)));
+        mainNpuCard.setContentDescription("NPU");
+        makeFocusable(mainNpuCard, 18f);
+        mainNpuCard.setOnClickListener(v -> openMainNpu());
+        FrameLayout chipBox = new FrameLayout(this);
+        chipBox.setBackground(glass(24, 0, 0,
+                Color.argb(40, 255, 255, 255),
+                Color.argb(26, 255, 255, 255)));
+        Icons.IconView chip = new Icons.IconView(this, Icons.CHIP,
+                Theme.accent());
+        chipBox.addView(chip, new FrameLayout.LayoutParams(
+                dp(30), dp(30), Gravity.CENTER));
+        mainNpuCard.addView(chipBox,
+                new LinearLayout.LayoutParams(dp(48), dp(48)));
+        TextView npuTitle = text("NPU", 23, Theme.text(), true);
+        LinearLayout.LayoutParams npuTitleLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        npuTitleLp.leftMargin = dp(18);
+        mainNpuCard.addView(npuTitle, npuTitleLp);
+        mainNpuDot = new Icons.IconView(this, Icons.DOT, Theme.muted());
+        mainNpuCard.addView(mainNpuDot,
+                new LinearLayout.LayoutParams(dp(13), dp(13)));
+        mainNpuState = text(" OFF", 19, Theme.text(), true);
+        mainNpuCard.addView(mainNpuState);
+        LinearLayout.LayoutParams npuLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(88));
+        npuLp.topMargin = dp(12);
+        right.addView(mainNpuCard, npuLp);
         return right;
+    }
+
+    /** Main NPU card: OFF opens the warning flow; ON or unsupported
+     *  opens Settings > Advanced on the NPU card (credit/status). */
+    private void openMainNpu() {
+        NpuEnable.Status s = NpuEnable.status();
+        if (s.probed && (s.on || !s.supported)) {
+            showSettingsPage(2, false, npuTurnOnBtn);
+            togglePanel(settingsSheet, mainNpuCard);
+        } else {
+            openNpuWarningFromMain();
+        }
+        refreshNpuRow();
+    }
+
+    private void openNpuWarningFromMain() {
+        if (NpuEnable.isBusy()) {
+            Toast.makeText(this,
+                    "NPU turn-on is working; give it a few seconds.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        settingsReturnGroup = -1; // B/confirm returns to main
+        togglePanel(npuSheet, mainNpuCard);
     }
 
     private void stylePillButton(Button b, float size) {
@@ -1449,39 +1654,51 @@ public class MainActivity extends Activity {
 
     private LinearLayout buildModeRow(final int mode) {
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(16), dp(6), dp(16), dp(6));
-        makeFocusable(row, 32f); // pill row
-        row.setOnClickListener(v -> selectMode(mode, true));
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setGravity(Gravity.CENTER);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        row.setContentDescription(ModeController.modeName(mode));
+        makeFocusable(row, 16f);
+        row.setOnClickListener(v -> {
+            selectMode(mode, true);
+            if (!busy && mode != activeMode) applySelectedDirect();
+        });
 
+        LinearLayout topLine = new LinearLayout(this);
+        topLine.setOrientation(LinearLayout.HORIZONTAL);
+        topLine.setGravity(Gravity.CENTER_VERTICAL);
+        topLine.addView(new View(this), new LinearLayout.LayoutParams(
+                0, dp(1), 1f));
         FrameLayout iconBox = new FrameLayout(this);
-        iconBox.setBackground(glass(22, 0, 0,
+        iconBox.setBackground(glass(24, 0, 0,
                 Color.argb(40, 255, 255, 255), Color.argb(26, 255, 255, 255)));
         Icons.IconView icon = new Icons.IconView(this,
                 Icons.MODE_ICON_TYPES[mode], Theme.muted());
-        FrameLayout.LayoutParams iconLp = new FrameLayout.LayoutParams(dp(28), dp(28));
-        iconLp.gravity = Gravity.CENTER;
-        iconBox.addView(icon, iconLp);
+        iconBox.addView(icon, new FrameLayout.LayoutParams(
+                dp(28), dp(28), Gravity.CENTER));
         modeIconViews[mode] = icon;
-        row.addView(iconBox, new LinearLayout.LayoutParams(dp(42), dp(42)));
+        topLine.addView(iconBox, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        LinearLayout checkSlot = new LinearLayout(this);
+        checkSlot.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        Icons.IconView check = new Icons.IconView(this, Icons.CHECK, Theme.accent());
+        check.setVisibility(View.INVISIBLE);
+        checkSlot.addView(check, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        checkViews[mode] = check;
+        topLine.addView(checkSlot, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(topLine, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        LinearLayout labels = new LinearLayout(this);
-        labels.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        labelsLp.leftMargin = dp(14);
-        labels.addView(text(ModeController.modeName(mode), 17, Theme.text(), true));
-        TextView sub = text(mode == TuneEngine.MODE_AUTO
-                ? "Target " + AutoFps.target(this)
-                        + " FPS · long-press changes target"
-                : MODE_SUBS[mode], 12, Theme.muted(), false);
-        if (mode == TuneEngine.MODE_CUSTOM) {
-            customSubView = sub;
-            sub.setText(customSubText());
-        }
+        TextView label = text(ModeController.modeName(mode), 17,
+                Theme.text(), true);
+        label.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        labelLp.topMargin = dp(7);
+        row.addView(label, labelLp);
         if (mode == TuneEngine.MODE_AUTO) {
-            autoSubView = sub;
             row.setOnLongClickListener(v -> {
                 int t = AutoFps.cycleTarget(this);
                 refreshAutoTexts();
@@ -1490,38 +1707,29 @@ public class MainActivity extends Activity {
                 return true;
             });
         }
-        labels.addView(sub);
-        row.addView(labels, labelsLp);
-
-        Icons.IconView check = new Icons.IconView(this, Icons.CHECK, Theme.accent());
-        check.setVisibility(View.INVISIBLE);
-        row.addView(check, new LinearLayout.LayoutParams(dp(26), dp(26)));
-        checkViews[mode] = check;
         modeRows[mode] = row;
         return row;
     }
 
-    /** Permanent left live feed: title + 4 bars, no panel, no buttons. */
+    /** Live speeds card: label + value, bar below, white limit line. */
     private LinearLayout buildFeedCard() {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(20), dp(16), dp(20), dp(16));
-        card.setBackground(glass(26, Theme.withAlpha(Theme.accent(), 90), 1f,
-                Theme.withAlpha(Theme.card(), 215), Theme.withAlpha(Theme.bgBottom(), 200)));
+        card.setPadding(dp(22), dp(16), dp(22), dp(16));
+        card.setBackground(dashCard());
 
         LinearLayout titleRow = new LinearLayout(this);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        titleRow.addView(text("Live speeds", 16, Theme.text(), true),
+        titleRow.addView(text("Live speeds", 18, Theme.text(), true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout liveRow = new LinearLayout(this);
         liveRow.setOrientation(LinearLayout.HORIZONTAL);
         liveRow.setGravity(Gravity.CENTER_VERTICAL);
         liveRow.addView(new Icons.IconView(this, Icons.DOT, Theme.accent()),
                 new LinearLayout.LayoutParams(dp(10), dp(10)));
-        TextView liveText = text(" LIVE", 12, Theme.accent(), true);
-        liveRow.addView(liveText);
+        liveRow.addView(text(" LIVE", 12, Theme.accent(), true));
         titleRow.addView(liveRow);
         card.addView(titleRow);
 
@@ -1531,27 +1739,31 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 4; i++) {
             BarRow row = new BarRow();
             row.policyIndex = i;
+            LinearLayout block = new LinearLayout(this);
+            block.setOrientation(LinearLayout.VERTICAL);
             LinearLayout line = new LinearLayout(this);
             line.setOrientation(LinearLayout.HORIZONTAL);
             line.setGravity(Gravity.CENTER_VERTICAL);
-            LinearLayout.LayoutParams lineLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(40));
-            lineLp.topMargin = dp(6);
-            line.addView(text(barLabels[i], 13, Theme.muted(), true),
-                    new LinearLayout.LayoutParams(dp(104), ViewGroup.LayoutParams.WRAP_CONTENT));
-            row.bar = new BarView(this);
-            // Aurora: every bar (GPU too) runs green -> cyan.
-            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(0, dp(12), 1f);
-            barLp.leftMargin = dp(10);
-            barLp.rightMargin = dp(10);
-            line.addView(row.bar, barLp);
-            row.value = text("…", 13, Theme.text(), true);
+            line.addView(text(barLabels[i], 14, Theme.muted(), true),
+                    new LinearLayout.LayoutParams(0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.value = text("…", 15, Theme.text(), true);
             row.value.setGravity(Gravity.END);
-            line.addView(row.value, new LinearLayout.LayoutParams(dp(126),
-                    ViewGroup.LayoutParams.WRAP_CONTENT));
-            row.line = line;
-            if (i < 3 && i >= TuneEngine.policyCount()) line.setVisibility(View.GONE);
-            card.addView(line, lineLp);
+            line.addView(row.value);
+            block.addView(line);
+            row.bar = new BarView(this);
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(12));
+            barLp.topMargin = dp(9);
+            block.addView(row.bar, barLp);
+            row.line = block;
+            if (i < 3 && i >= TuneEngine.policyCount())
+                block.setVisibility(View.GONE);
+            LinearLayout.LayoutParams blockLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            blockLp.topMargin = dp(i == 0 ? 20 : 22);
+            card.addView(block, blockLp);
             barRows[i] = row;
         }
         return card;
@@ -1653,6 +1865,7 @@ public class MainActivity extends Activity {
             if (aboutSheet != null) aboutSheet.setVisibility(View.INVISIBLE);
             if (updateSheet != null) updateSheet.setVisibility(View.INVISIBLE);
             if (shieldSheet != null) shieldSheet.setVisibility(View.INVISIBLE);
+            if (npuSheet != null) npuSheet.setVisibility(View.INVISIBLE);
             settingsScrim.setVisibility(View.GONE);
             gearBtn.setRotation(0f);
             if (sheetRing != null) sheetRing.reset();
@@ -1917,8 +2130,8 @@ public class MainActivity extends Activity {
         if (focusRing != null) focusRing.hold();
         List<View> views = new ArrayList<>();
         views.add(feedCard);
-                for (LinearLayout r : modeRows) views.add(r);
-        views.add(applyBtn);
+        for (LinearLayout r : modeRows) if (r != null) views.add(r);
+        if (mainNpuCard != null) views.add(mainNpuCard);
         for (int i = 0; i < views.size(); i++) {
             View v = views.get(i);
             v.setAlpha(0f);
@@ -2005,6 +2218,7 @@ public class MainActivity extends Activity {
                 : panel == aboutSheet ? aboutCloseBtn
                 : panel == updateSheet ? updateActionBtn
                 : panel == shieldSheet ? shieldCancelBtn
+                : panel == npuSheet ? npuConfirmBtn
                 : panel == settingsSheet
                         ? settingsLandingFocus(settingsGroup)
                         : settingsCloseBtn;
@@ -2139,12 +2353,14 @@ public class MainActivity extends Activity {
                 // coupled onto the selected mode row.
                 blockMainInput(false);
                 if (focusRing != null) focusRing.hold();
-                selectedMainView = modeRows[selectedMode];
-                modeRows[selectedMode].requestFocus();
-                // Snap main ring directly (held = no glide/float).
-                Object tag = modeRows[selectedMode].getTag();
+                View landing = (opener == gearBtn
+                        || opener == mainNpuCard)
+                        ? opener : modeRows[selectedMode];
+                selectedMainView = landing;
+                landing.requestFocus();
+                Object tag = landing.getTag();
                 if (focusRing != null) focusRing.moveTo(
-                        modeRows[selectedMode],
+                        landing,
                         tag instanceof Float ? (Float) tag : 14f);
             }
             recordInput("type=sheet-transition phase=close-end gen="
@@ -2224,7 +2440,7 @@ public class MainActivity extends Activity {
 
     private LinearLayout settingsRow(String title, String subtitle, View valueView,
                                      Runnable onTap) {
-        return settingsRowH(title, subtitle, valueView, onTap, 50);
+        return settingsRowH(title, subtitle, valueView, onTap, 56);
     }
 
     private LinearLayout settingsRowH(String title, String subtitle, View valueView,
@@ -2248,7 +2464,15 @@ public class MainActivity extends Activity {
         LinearLayout labels = new LinearLayout(this);
         labels.setOrientation(LinearLayout.VERTICAL);
         labels.addView(text(title, 15, Theme.text(), true));
-        labels.addView(text(subtitle, 12, Theme.muted(), false));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            if (subtitle.indexOf('\n') >= 0) {
+                TextView sub = multiText(subtitle, 12, Theme.muted(), false, 2);
+                sub.setEllipsize(null);
+                labels.addView(sub);
+            } else {
+                labels.addView(text(subtitle, 12, Theme.muted(), false));
+            }
+        }
         row.addView(labels, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (valueView != null) row.addView(valueView);
@@ -2396,7 +2620,7 @@ public class MainActivity extends Activity {
         }
         // Turning ON first shows the warning sheet; Cancel is the
         // default focus so an accidental A press cannot enable it.
-        settingsReturnGroup = 2; // Memory
+        settingsReturnGroup = 2; // Advanced
         togglePanel(shieldSheet, shieldRow != null ? shieldRow : gearBtn);
     }
 
@@ -2486,6 +2710,315 @@ public class MainActivity extends Activity {
         shieldSheet.addView(buttons, buttonsLp);
     }
 
+    // ---------- NPU (Settings > Advanced, approved mockup) ----------
+
+    /** NPU card exactly like the mockup: chip icon in a circle,
+     *  NPU + subtitle, OFF/ON pill, firmware row, big button. */
+    private LinearLayout buildNpuCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(16), dp(10), dp(16), dp(12));
+        card.setBackground(glass(24,
+                Theme.withAlpha(Theme.accent2(), 190), 1.4f,
+                Theme.withAlpha(Theme.accent2(), 52),
+                Theme.withAlpha(Theme.accent(), 30)));
+        card.setContentDescription("NPU");
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout chipCircle = new FrameLayout(this);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(Theme.withAlpha(Theme.accent2(), 70));
+        circle.setStroke(dp(1.4f), Theme.accent2());
+        chipCircle.setBackground(circle);
+        Icons.IconView chip = new Icons.IconView(this, Icons.CHIP,
+                Theme.accent2());
+        FrameLayout.LayoutParams chipLp = new FrameLayout.LayoutParams(
+                dp(34), dp(34), Gravity.CENTER);
+        chipCircle.addView(chip, chipLp);
+        top.addView(chipCircle, new LinearLayout.LayoutParams(dp(52), dp(52)));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        labelsLp.leftMargin = dp(16);
+        labels.addView(text("NPU", 24, Theme.text(), true));
+        top.addView(labels, labelsLp);
+        npuStatusPill = text("\u25cf OFF", 13, Theme.muted(), true);
+        npuStatusPill.setGravity(Gravity.CENTER);
+        npuStatusPill.setPadding(dp(14), dp(6), dp(14), dp(6));
+        npuStatusPill.setBackground(glass(16,
+                Color.argb(110, 255, 255, 255), 1f,
+                Color.argb(36, 0, 0, 0), Color.argb(36, 0, 0, 0)));
+        top.addView(npuStatusPill);
+        card.addView(top);
+
+        LinearLayout firmwareRow = new LinearLayout(this);
+        firmwareRow.setOrientation(LinearLayout.HORIZONTAL);
+        firmwareRow.setGravity(Gravity.CENTER_VERTICAL);
+        firmwareRow.setPadding(dp(14), dp(6), dp(14), dp(6));
+        firmwareRow.setBackground(glass(16,
+                Color.argb(60, 255, 255, 255), 1f,
+                Color.argb(70, 0, 0, 0), Color.argb(70, 0, 0, 0)));
+        firmwareRow.addView(text("Firmware", 13, Theme.muted(), false),
+                new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        npuFirmwareValue = text("Checking\u2026", 13, Theme.muted(), true);
+        firmwareRow.addView(npuFirmwareValue);
+        LinearLayout.LayoutParams fwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(34));
+        fwLp.topMargin = dp(8);
+        card.addView(firmwareRow, fwLp);
+
+        npuResultText = text("", 12, Theme.amber(), false);
+        npuResultText.setVisibility(View.GONE);
+        LinearLayout.LayoutParams resultLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        resultLp.topMargin = dp(6);
+        card.addView(npuResultText, resultLp);
+
+        npuTurnOnBtn = new Button(this);
+        npuTurnOnBtn.setText("Turn on NPU (until restart)");
+        stylePillButton(npuTurnOnBtn, 15);
+        npuTurnOnBtn.setTextColor(Theme.onAccent());
+        npuTurnOnBtn.setBackground(glass(22, 0, 0,
+                Theme.accent2(), Theme.accent()));
+        npuTurnOnBtn.setContentDescription("Turn on NPU (until restart)");
+        makeFocusable(npuTurnOnBtn, 22f);
+        npuTurnOnBtn.setOnClickListener(v -> openNpuWarning());
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        btnLp.topMargin = dp(8);
+        card.addView(npuTurnOnBtn, btnLp);
+
+        // Credit lives inside the NPU card, always visible in
+        // OFF / ON / success / failure states (code123: it was
+        // clipped at the page bottom and hidden on failure).
+        npuCreditView = text(
+                "NPU modules by The412Banner / O3P Tools + yantalibal-null (GPL-2.0)",
+                12, Theme.text(), true);
+        npuCreditView.setGravity(Gravity.CENTER);
+        npuCreditView.setSingleLine(false);
+        npuCreditView.setMaxLines(2);
+        LinearLayout.LayoutParams creditLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        creditLp.topMargin = dp(7);
+        card.addView(npuCreditView, creditLp);
+
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        card.setLayoutParams(cardLp);
+        return card;
+    }
+
+    /** Live NPU status pill + firmware row; probe runs off-thread. */
+    private void refreshNpuRow() {
+        if (npuStatusPill == null) return;
+        NpuEnable.refreshAsync(this, () -> handler.post(this::refreshNpuRowUi));
+        refreshNpuRowUi();
+    }
+
+    private void refreshNpuRowUi() {
+        if (npuStatusPill == null) return;
+        NpuEnable.Status s = NpuEnable.status();
+        boolean busy = NpuEnable.isBusy();
+        if (!s.probed) {
+            npuStatusPill.setText("\u25cf \u2026");
+            npuFirmwareValue.setText("Checking\u2026");
+            npuFirmwareValue.setTextColor(Theme.muted());
+        } else if (s.on) {
+            npuStatusPill.setText("\u25cf ON");
+            npuStatusPill.setTextColor(Theme.onAccent());
+            npuStatusPill.setBackground(glass(16, 0, 0,
+                    Theme.accent(), Theme.accent2()));
+            npuFirmwareValue.setText(s.firmware + " \u00b7 " + s.deviceLabel + " Supported");
+            npuFirmwareValue.setTextColor(Theme.accent());
+        } else {
+            npuStatusPill.setText("\u25cf OFF");
+            npuStatusPill.setTextColor(Theme.muted());
+            npuStatusPill.setBackground(glass(16,
+                    Color.argb(110, 255, 255, 255), 1f,
+                    Color.argb(36, 0, 0, 0), Color.argb(36, 0, 0, 0)));
+            if (s.supported) {
+                npuFirmwareValue.setText(s.firmware + " \u00b7 " + s.deviceLabel + " Supported");
+                npuFirmwareValue.setTextColor(Theme.accent());
+            } else {
+                npuFirmwareValue.setText(s.firmware + " \u00b7 Not supported");
+                npuFirmwareValue.setTextColor(Theme.danger());
+            }
+        }
+        if (npuTurnOnBtn != null) {
+            npuTurnOnBtn.setText(busy ? "Turning on NPU\u2026"
+                    : s.on ? "NPU is ON (until restart)"
+                    : "Turn on NPU (until restart)");
+            npuTurnOnBtn.setAlpha(!s.probed || s.supported ? 1f : 0.55f);
+        }
+        if (mainNpuState != null) {
+            mainNpuState.setText(busy ? " …"
+                    : !s.probed ? " …" : s.on ? " ON" : " OFF");
+        }
+        if (mainNpuDot != null) {
+            mainNpuDot.setIcon(Icons.DOT, s.on
+                    ? Color.rgb(74, 222, 128) : Theme.muted());
+        }
+        if (mainNpuCard != null) {
+            mainNpuCard.setContentDescription(busy
+                    ? "NPU turning on"
+                    : s.on ? "NPU ON" : "NPU OFF");
+        }
+        refreshSettingsSummaries();
+    }
+
+    private void openNpuWarning() {
+        if (NpuEnable.isBusy()) {
+            Toast.makeText(this, "NPU turn-on is working; give it a few seconds.",
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        NpuEnable.Status s = NpuEnable.status();
+        if (s.probed && !s.supported) {
+            String msg = "NPU not turned on: " + s.gateReason
+                    + ". Nothing was loaded.";
+            showNpuResult(msg);
+            MemoryShield.appendLog(this, "NPU refused in Settings: " + msg);
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (s.on && s.ready) {
+            Toast.makeText(this,
+                    "NPU is already ON. Restart turns it off again.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (npuWarningBody != null) {
+            npuWarningBody.setText(s.deviceLabel + ", firmware "
+                    + s.testedFirmware + " only.\n"
+                    + "NPU stays on until you restart.\n"
+                    + "Restart turns it off again.\n"
+                    + "Apps can use the AI chip after this.");
+        }
+        settingsReturnGroup = 2; // Advanced
+        togglePanel(npuSheet, npuTurnOnBtn != null ? npuTurnOnBtn : gearBtn);
+    }
+
+    private void showNpuResult(String msg) {
+        if (npuResultText == null) return;
+        npuResultText.setText(msg);
+        npuResultText.setSingleLine(false);
+        npuResultText.setMaxLines(3);
+        npuResultText.setVisibility(View.VISIBLE);
+        // Credit stays visible on failure too; removing the
+        // duplicate Advanced Save log row freed the height.
+        if (npuCreditView != null)
+            npuCreditView.setVisibility(View.VISIBLE);
+        if (npuCredit2View != null)
+            npuCredit2View.setVisibility(View.VISIBLE);
+    }
+
+    private void confirmNpuEnable() {
+        MemoryShield.appendLog(this, "NPU warning confirmed in Settings.");
+        returnToSettingsGroup();
+        refreshNpuRow();
+        NpuEnable.enable(this, (success, message) -> handler.post(() -> {
+            refreshNpuRow();
+            if (!success) showNpuResult(message);
+            else {
+                if (npuResultText != null)
+                    npuResultText.setVisibility(View.GONE);
+                if (npuCreditView != null)
+                    npuCreditView.setVisibility(View.VISIBLE);
+                if (npuCredit2View != null)
+                    npuCredit2View.setVisibility(View.VISIBLE);
+            }
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        }));
+        // Busy state on the button right away.
+        handler.postDelayed(this::refreshNpuRow, 300);
+    }
+
+    /** Warning sheet exactly like the mockup: chip, easy words,
+     *  Cancel / Turn on with the ring landing on Turn on. */
+    private void buildNpuSheet() {
+        npuSheet = new LinearLayout(this);
+        npuSheet.setOrientation(LinearLayout.VERTICAL);
+        npuSheet.setGravity(Gravity.CENTER_HORIZONTAL);
+        npuSheet.setPadding(dp(28), dp(20), dp(28), dp(20));
+        npuSheet.setBackground(panelGlass(26));
+        npuSheet.setElevation(dpf(18));
+
+        FrameLayout chipCircle = new FrameLayout(this);
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(Theme.withAlpha(Theme.accent2(), 80));
+        circle.setStroke(dp(1.4f), Theme.accent2());
+        chipCircle.setBackground(circle);
+        chipCircle.addView(new Icons.IconView(this, Icons.CHIP,
+                Theme.accent2()), new FrameLayout.LayoutParams(
+                dp(52), dp(52), Gravity.CENTER));
+        npuSheet.addView(chipCircle,
+                new LinearLayout.LayoutParams(dp(84), dp(84)));
+
+        TextView title = text("Turn on NPU?", 26, Theme.text(), true);
+        title.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleLp.topMargin = dp(14);
+        npuSheet.addView(title, titleLp);
+
+        TextView body = multiText("Portal 2 .338 / Portal 3 .259 only.\n"
+                + "NPU stays on until you restart.\n"
+                + "Restart turns it off again.\n"
+                + "Apps can use the AI chip after this.",
+                15, Theme.muted(), false, 4);
+        npuWarningBody = body;
+        body.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        bodyLp.topMargin = dp(10);
+        npuSheet.addView(body, bodyLp);
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams buttonsLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        buttonsLp.topMargin = dp(18);
+
+        npuCancelBtn = new Button(this);
+        npuCancelBtn.setText("Cancel");
+        stylePillButton(npuCancelBtn, 15);
+        npuCancelBtn.setTextColor(Theme.muted());
+        npuCancelBtn.setBackground(glass(24,
+                Color.argb(90, 255, 255, 255), 1f,
+                Color.TRANSPARENT, Color.TRANSPARENT));
+        makeFocusable(npuCancelBtn, 24f);
+        npuCancelBtn.setOnClickListener(v -> returnToSettingsGroup());
+        buttons.addView(npuCancelBtn, new LinearLayout.LayoutParams(
+                0, dp(50), 1f));
+
+        npuConfirmBtn = new Button(this);
+        npuConfirmBtn.setText("Turn on");
+        stylePillButton(npuConfirmBtn, 15);
+        npuConfirmBtn.setTextColor(Theme.onAccent());
+        npuConfirmBtn.setBackground(glass(24, 0, 0,
+                Theme.accent2(), Theme.accent()));
+        makeFocusable(npuConfirmBtn, 24f);
+        npuConfirmBtn.setOnClickListener(v -> confirmNpuEnable());
+        LinearLayout.LayoutParams confirmLp = new LinearLayout.LayoutParams(
+                0, dp(50), 1f);
+        confirmLp.leftMargin = dp(16);
+        buttons.addView(npuConfirmBtn, confirmLp);
+
+        npuSheet.addView(buttons, buttonsLp);
+    }
+
     private void refreshFpsHudRow() {
         if (fpsHudToggleValue == null) return;
         setTogglePill(fpsHudToggleValue, FpsMeter.hudEnabled(this));
@@ -2525,10 +3058,11 @@ public class MainActivity extends Activity {
             accessRowValue.setIcon(ok ? Icons.CHECK : Icons.CHEVRON,
                     ok ? Theme.accent() : Theme.muted());
         }
-        refreshTriggerPill(m1m2ToggleValue, QuickPanel.triggerM1M2(this));
-        refreshTriggerPill(sticksToggleValue, QuickPanel.triggerSticks(this));
-        refreshTriggerPill(floatingToggleValue,
-                QuickPanel.triggerFloating(this));
+        refreshTriggerMapCards();
+        refreshSwitch(sticksToggleValue, sticksSwitchTrack,
+                sticksSwitchKnob, QuickPanel.triggerSticks(this));
+        refreshSwitch(floatingToggleValue, floatingSwitchTrack,
+                floatingSwitchKnob, QuickPanel.triggerFloating(this));
         refreshPermissionStrip();
         refreshSettingsSummaries();
     }
@@ -2550,12 +3084,172 @@ public class MainActivity extends Activity {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
 
-    private void toggleTriggerM1M2() {
-        boolean on = !QuickPanel.triggerM1M2(this);
-        QuickPanel.setTriggerM1M2(this, on);
-        afterTriggerChange(on
-                ? "M1 / M2 trigger on."
-                : "M1 / M2 trigger off. The buttons keep normal behavior.");
+    /** Visual card order -> QuickPanel mapping value. */
+    private static final int[] TRIGGER_MAP_ORDER = {
+            QuickPanel.MAP_M1, QuickPanel.MAP_M2,
+            QuickPanel.MAP_BOTH, QuickPanel.MAP_OFF};
+
+    private void selectTriggerMap(int map) {
+        QuickPanel.setTriggerMap(this, map);
+        String msg;
+        switch (map) {
+            case QuickPanel.MAP_M1:
+                msg = "Panel opens with M1 only. M2 stays free for your game.";
+                break;
+            case QuickPanel.MAP_M2:
+                msg = "Panel opens with M2 only. M1 stays free for your game.";
+                break;
+            case QuickPanel.MAP_BOTH:
+                msg = "Panel opens with M1 + M2.";
+                break;
+            default:
+                msg = "M1 / M2 off. Both buttons stay free for your game.";
+                break;
+        }
+        afterTriggerChange(msg);
+    }
+
+    /** Selected card = accent fill + check; others glass. */
+    private void refreshTriggerMapCards() {
+        int map = QuickPanel.triggerMap(this);
+        for (int i = 0; i < triggerMapCards.length; i++) {
+            LinearLayout card = triggerMapCards[i];
+            if (card == null) continue;
+            boolean selected = TRIGGER_MAP_ORDER[i] == map;
+            card.setBackground(selected
+                    ? glass(18, Theme.accent(), 1.5f,
+                            Theme.accent(), Theme.accent2())
+                    : glass(18, Color.argb(64, 255, 255, 255), 1f,
+                            Color.argb(46, 255, 255, 255),
+                            Color.argb(20, 255, 255, 255)));
+            if (triggerMapTitles[i] != null) {
+                triggerMapTitles[i].setTextColor(selected
+                        ? Theme.onAccent() : Theme.text());
+            }
+            if (triggerMapDefaults[i] != null) {
+                triggerMapDefaults[i].setTextColor(selected
+                        ? Theme.onAccent() : Theme.muted());
+            }
+            if (triggerMapChecks[i] != null) {
+                triggerMapChecks[i].setVisibility(selected
+                        ? View.VISIBLE : View.INVISIBLE);
+                triggerMapChecks[i].setTint(Theme.onAccent());
+            }
+        }
+    }
+
+    /** Mockup switch: state text + track with knob at the end. */
+    private void refreshSwitch(TextView state, FrameLayout track,
+                               View knob, boolean on) {
+        if (state != null) {
+            state.setText(on ? "On" : "Off");
+            state.setTextColor(on ? Theme.accent() : Theme.muted());
+        }
+        if (track != null) {
+            track.setBackground(glass(14, Color.argb(64, 255, 255, 255),
+                    1f, on ? Theme.accent() : Color.argb(70, 255, 255, 255),
+                    on ? Theme.accent2() : Color.argb(46, 255, 255, 255)));
+        }
+        if (knob != null) {
+            FrameLayout.LayoutParams lp =
+                    (FrameLayout.LayoutParams) knob.getLayoutParams();
+            lp.gravity = (on ? Gravity.END : Gravity.START)
+                    | Gravity.CENTER_VERTICAL;
+            knob.setLayoutParams(lp);
+        }
+    }
+
+    private TextView keyChip(String label) {
+        TextView chip = text(label, 13, Color.WHITE, true);
+        chip.setGravity(Gravity.CENTER);
+        chip.setPadding(dp(10), dp(5), dp(10), dp(5));
+        chip.setBackground(glass(10, Color.argb(90, 255, 255, 255), 1f,
+                Color.argb(150, 0, 0, 0), Color.argb(110, 0, 0, 0)));
+        return chip;
+    }
+
+    /** One mapping card: key chip(s) + title (+ Default) + check. */
+    private LinearLayout triggerMapCard(int index, String title,
+                                        String... chips) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(16), dp(6), dp(14), dp(6));
+        makeFocusable(card, 18f);
+        card.setContentDescription(title);
+        final int map = TRIGGER_MAP_ORDER[index];
+        card.setOnClickListener(v -> selectTriggerMap(map));
+        for (String chip : chips) {
+            TextView c = keyChip(chip);
+            LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            chipLp.rightMargin = dp(8);
+            card.addView(c, chipLp);
+        }
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        TextView titleView = text(title, 16, Theme.text(), true);
+        labels.addView(titleView);
+        TextView def = text("Default", 11, Theme.muted(), true);
+        def.setVisibility(map == QuickPanel.MAP_BOTH
+                ? View.VISIBLE : View.INVISIBLE);
+        labels.addView(def);
+        card.addView(labels, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Icons.IconView check = new Icons.IconView(this, Icons.CHECK,
+                Theme.onAccent());
+        check.setVisibility(View.INVISIBLE);
+        card.addView(check, new LinearLayout.LayoutParams(dp(24), dp(24)));
+        triggerMapCards[index] = card;
+        triggerMapTitles[index] = titleView;
+        triggerMapDefaults[index] = def;
+        triggerMapChecks[index] = check;
+        return card;
+    }
+
+    /** L3+R3 / Floating row: title left, On/Off + switch right. */
+    private LinearLayout switchRow(String title, boolean on,
+                                   Runnable onTap, TextView[] stateOut,
+                                   FrameLayout[] trackOut, View[] knobOut) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(18), dp(6), dp(16), dp(6));
+        row.setBackground(glass(22, Color.argb(48, 255, 255, 255), 1f,
+                Color.argb(34, 255, 255, 255),
+                Color.argb(18, 255, 255, 255)));
+        makeFocusable(row, 22f);
+        row.setContentDescription(title);
+        row.setOnClickListener(v -> onTap.run());
+        row.addView(text(title, 15, Theme.text(), true),
+                new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView state = text(on ? "On" : "Off", 13,
+                on ? Theme.accent() : Theme.muted(), true);
+        row.addView(state);
+        FrameLayout track = new FrameLayout(this);
+        View knob = new View(this);
+        knob.setBackground(glass(11, 0, 0, Color.WHITE, Color.WHITE));
+        FrameLayout.LayoutParams knobLp = new FrameLayout.LayoutParams(
+                dp(22), dp(22));
+        knobLp.leftMargin = dp(3);
+        knobLp.rightMargin = dp(3);
+        knobLp.gravity = (on ? Gravity.END : Gravity.START)
+                | Gravity.CENTER_VERTICAL;
+        track.addView(knob, knobLp);
+        LinearLayout.LayoutParams trackLp = new LinearLayout.LayoutParams(
+                dp(54), dp(28));
+        trackLp.leftMargin = dp(12);
+        row.addView(track, trackLp);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
+        lp.topMargin = dp(6);
+        row.setLayoutParams(lp);
+        stateOut[0] = state;
+        trackOut[0] = track;
+        knobOut[0] = knob;
+        return row;
     }
 
     private void toggleTriggerSticks() {
@@ -2716,15 +3410,15 @@ public class MainActivity extends Activity {
     // ---------- organized Settings: groups + page stack ----------
 
     private static final String[] SETTINGS_GROUP_NAMES = {
-            "Quick Panel", "Performance", "Memory", "Display", "App"};
+            "Quick Panel", "Performance", "Advanced", "Display", "App"};
     private static final String[] SETTINGS_GROUP_SUBS = {
             "Panel, triggers and permissions",
             "Auto target, boot and quick tile",
-            "Memory Shield, Cache Guard, Clear RAM",
+            "NPU, Memory Shield, Cache Guard",
             "FPS HUD, theme and animations",
             "Updates, setup, report and About"};
     private static final int[] SETTINGS_GROUP_ICONS = {
-            Icons.PANEL, Icons.BOLT, Icons.MEMORY, Icons.SUN, Icons.GEAR};
+            Icons.PANEL, Icons.BOLT, Icons.CHIP, Icons.SUN, Icons.GEAR};
 
     private void openSettingsFromGear() {
         if (sheetOpen && activeSheet == settingsSheet) {
@@ -2992,8 +3686,9 @@ public class MainActivity extends Activity {
         settingsGroupSummaries[0].setTextColor(panelReady
                 ? Theme.accent() : Theme.amber());
         settingsGroupSummaries[1].setText("Auto " + AutoFps.target(this));
-        settingsGroupSummaries[2].setText(MemoryShield.isEnabled(this)
-                ? "Shield ON" : "Shield OFF");
+        settingsGroupSummaries[2].setText(NpuEnable.status().on
+                ? "NPU ON" : MemoryShield.isEnabled(this)
+                ? "Shield ON" : "NPU OFF");
         settingsGroupSummaries[3].setText(Theme.NAMES[Theme.index()]
                 + (Theme.matchLed() ? " · LED" : ""));
         String v = Updater.installedVersionName(this);
@@ -3047,16 +3742,16 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout settingsGroupPage(String title, String subtitle) {
+        // Code124: subpage headers are title only. Descriptions
+        // live only on the main Settings group cards.
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.addView(text(title, 21, Theme.text(), true));
-        TextView sub = text(subtitle, 13, Theme.muted(), false);
-        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+        TextView head = text(title, 21, Theme.text(), true);
+        LinearLayout.LayoutParams headLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(2);
-        subLp.bottomMargin = dp(4);
-        page.addView(sub, subLp);
+        headLp.bottomMargin = dp(6);
+        page.addView(head, headLp);
         return page;
     }
 
@@ -3101,34 +3796,101 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---- 1 Quick Panel ----
-        LinearLayout quickPage = settingsGroupPage("Quick Panel",
-                "Open the menu inside your game.");
+        // Code132 mapping page, mockup exact in content/order:
+        // header (master toggle kept on the title row so the
+        // panel can still be turned off), Open panel with, the
+        // 2x2 mapping grid, free-button note, L3+R3 and Floating
+        // switch rows, permission strip. Height budget inside
+        // the fixed 356dp page: 48 header + 22 label + 108 grid
+        // + 24 note + 100 switches + 48 strip = 350dp.
+        LinearLayout quickPage = new LinearLayout(this);
+        quickPage.setOrientation(LinearLayout.VERTICAL);
         TextView[] pillBox = new TextView[1];
-        LinearLayout quickRow = settingsRow("Quick Panel",
-                QuickPanel.statusText(this),
-                toggleValue(Icons.PANEL, QuickPanel.isEnabled(this)
-                        && QuickPanel.ready(this), pillBox),
-                this::toggleQuickPanel);
+        LinearLayout quickHeader = new LinearLayout(this);
+        quickHeader.setOrientation(LinearLayout.HORIZONTAL);
+        quickHeader.setGravity(Gravity.CENTER_VERTICAL);
+        makeFocusable(quickHeader, 18f);
+        quickHeader.setContentDescription("Quick Panel");
+        quickHeader.setOnClickListener(v -> toggleQuickPanel());
+        LinearLayout quickLabels = new LinearLayout(this);
+        quickLabels.setOrientation(LinearLayout.VERTICAL);
+        quickLabels.addView(text("Quick Panel", 21, Theme.text(), true));
+        quickRowSubtitle = text(QuickPanel.statusText(this), 12,
+                Theme.muted(), false);
+        quickLabels.addView(quickRowSubtitle);
+        quickHeader.addView(quickLabels, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        quickHeader.addView(toggleValue(Icons.PANEL,
+                QuickPanel.isEnabled(this) && QuickPanel.ready(this),
+                pillBox));
         quickToggleValue = pillBox[0];
-        quickRowSubtitle = (TextView) ((LinearLayout) quickRow.getChildAt(0))
-                .getChildAt(1);
-        quickPage.addView(quickRow);
-        settingsGroupFirstRow[1] = quickRow;
-        quickPage.addView(settingsRow("M1 / M2 buttons",
-                "Rear buttons open and close the panel",
-                triggerValue(Icons.PANEL, QuickPanel.triggerM1M2(this), pillBox),
-                this::toggleTriggerM1M2));
-        m1m2ToggleValue = pillBox[0];
-        quickPage.addView(settingsRow("Both sticks L3 + R3",
-                "Press both sticks together; single clicks reach the game",
-                triggerValue(Icons.STICKS, QuickPanel.triggerSticks(this), pillBox),
-                this::toggleTriggerSticks));
-        sticksToggleValue = pillBox[0];
-        quickPage.addView(settingsRow("Floating button",
-                "Tap for panel, drag to move, long-press turns it off",
-                triggerValue(Icons.FLOATING, QuickPanel.triggerFloating(this), pillBox),
-                this::toggleTriggerFloating));
-        floatingToggleValue = pillBox[0];
+        quickHeader.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
+        quickPage.addView(quickHeader);
+        settingsGroupFirstRow[1] = quickHeader;
+
+        TextView openWith = text("Open panel with", 14,
+                Theme.muted(), false);
+        LinearLayout.LayoutParams openWithLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        openWithLp.topMargin = dp(4);
+        openWithLp.bottomMargin = dp(2);
+        quickPage.addView(openWith, openWithLp);
+
+        String[] mapTitles = {"M1 only", "M2 only", "M1 + M2", "Off"};
+        String[][] mapChips = {{"M1"}, {"M2"}, {"M1", "M2"}, {"-"}};
+        for (int r = 0; r < 2; r++) {
+            LinearLayout gridRow = new LinearLayout(this);
+            gridRow.setOrientation(LinearLayout.HORIZONTAL);
+            for (int c = 0; c < 2; c++) {
+                int i = r * 2 + c;
+                LinearLayout card = triggerMapCard(i, mapTitles[i],
+                        mapChips[i]);
+                LinearLayout.LayoutParams cardLp =
+                        new LinearLayout.LayoutParams(0, dp(50), 1f);
+                if (c == 0) cardLp.rightMargin = dp(8);
+                gridRow.addView(card, cardLp);
+            }
+            LinearLayout.LayoutParams gridLp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+            gridLp.topMargin = dp(r == 0 ? 2 : 8);
+            quickPage.addView(gridRow, gridLp);
+        }
+        refreshTriggerMapCards();
+
+        TextView freeNote = text(
+                "The other button stays free for your game.", 13,
+                Theme.accent(), false);
+        freeNote.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams noteLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        noteLp.topMargin = dp(8);
+        noteLp.bottomMargin = dp(2);
+        quickPage.addView(freeNote, noteLp);
+
+        TextView[] stateBox = new TextView[1];
+        FrameLayout[] trackBox = new FrameLayout[1];
+        View[] knobBox = new View[1];
+        quickPage.addView(switchRow("L3 + R3",
+                QuickPanel.triggerSticks(this),
+                this::toggleTriggerSticks, stateBox, trackBox, knobBox));
+        sticksToggleValue = stateBox[0];
+        sticksSwitchTrack = trackBox[0];
+        sticksSwitchKnob = knobBox[0];
+        quickPage.addView(switchRow("Floating button",
+                QuickPanel.triggerFloating(this),
+                this::toggleTriggerFloating, stateBox, trackBox, knobBox));
+        floatingToggleValue = stateBox[0];
+        floatingSwitchTrack = trackBox[0];
+        floatingSwitchKnob = knobBox[0];
+        refreshSwitch(sticksToggleValue, sticksSwitchTrack,
+                sticksSwitchKnob, QuickPanel.triggerSticks(this));
+        refreshSwitch(floatingToggleValue, floatingSwitchTrack,
+                floatingSwitchKnob, QuickPanel.triggerFloating(this));
 
         permissionStrip = new LinearLayout(this);
         permissionStrip.setOrientation(LinearLayout.HORIZONTAL);
@@ -3147,8 +3909,8 @@ public class MainActivity extends Activity {
         permissionStrip.addView(permissionStripText, stripTextLp);
         permissionStrip.addView(chevronIcon());
         LinearLayout.LayoutParams stripLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        stripLp.topMargin = dp(8);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
+        stripLp.topMargin = dp(6);
         permissionStrip.setLayoutParams(stripLp);
         quickPage.addView(permissionStrip);
         settingsPages[1] = quickPage;
@@ -3162,14 +3924,14 @@ public class MainActivity extends Activity {
         overlayRowValue = new Icons.IconView(this, Icons.CHEVRON, Theme.muted());
         overlayRowValue.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
         LinearLayout overlayRow = settingsRow("Permission: over games",
-                "Show the panel on top of the game", overlayRowValue,
+                "", overlayRowValue,
                 this::openOverlaySettings);
         permPage.addView(overlayRow);
         settingsGroupFirstRow[6] = overlayRow;
         accessRowValue = new Icons.IconView(this, Icons.CHEVRON, Theme.muted());
         accessRowValue.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
         permPage.addView(settingsRow("Permission: accessibility",
-                "Hear only panel buttons, nothing else", accessRowValue,
+                "", accessRowValue,
                 this::openAccessibilitySettings));
         settingsPages[6] = permPage;
         pages.addView(permPage, new FrameLayout.LayoutParams(
@@ -3182,7 +3944,7 @@ public class MainActivity extends Activity {
         autoTargetValue = text(AutoFps.target(this) + " FPS", 13,
                 Theme.accent(), true);
         LinearLayout autoRow = settingsRow("Auto FPS target",
-                "Frame rate Auto tries to hold, as cold as possible",
+                "",
                 autoTargetValue, () -> {
                     int t = AutoFps.cycleTarget(this);
                     refreshAutoTexts();
@@ -3192,7 +3954,7 @@ public class MainActivity extends Activity {
         perfPage.addView(autoRow);
         settingsGroupFirstRow[2] = autoRow;
         perfPage.addView(settingsRow("Reapply on boot",
-                "Your last mode comes back after restart",
+                "",
                 toggleValue(Icons.CLOCK, bootReapplyPref, pillBox), () -> {
                     bootReapplyPref = !bootReapplyPref;
                     ModeController.setBootReapply(this, bootReapplyPref);
@@ -3208,7 +3970,7 @@ public class MainActivity extends Activity {
                 }));
         bootToggleValue = pillBox[0];
         perfPage.addView(settingsRow("Add quick tile",
-                "Change modes from Quick Settings", chevronIcon(),
+                "", chevronIcon(),
                 this::requestAddTile));
         TextView safety = text("Safety: only lowers limits, never overclocking "
                 + "or voltages. Do not use another tuner at the same time.",
@@ -3226,33 +3988,43 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
 
-        // ---- 3 Memory ----
-        LinearLayout memoryPage = settingsGroupPage("Memory",
-                "Keep your game and ColdTune alive.");
-        shieldRow = settingsRow("Memory Shield",
-                "Protects ColdTune and your game from Android memory kills",
+        // ---- 3 Advanced (mockup: Settings > Advanced) ----
+        // NPU card on top (credit inside card, always visible),
+        // then Memory Shield / Cache Guard rows. No duplicate
+        // Save log here; Settings > App keeps "Save log file".
+        LinearLayout memoryPage = settingsGroupPage("Advanced",
+                "NPU, Memory Shield and Cache Guard.");
+        memoryPage.addView(buildNpuCard());
+        settingsGroupFirstRow[3] = npuTurnOnBtn;
+        shieldRow = settingsRowH("Memory Shield",
+                MemoryShield.subtitle(this),
                 toggleValue(Icons.SHIELD, MemoryShield.isEnabled(this),
-                        pillBox), this::toggleMemoryShield);
+                        pillBox), this::toggleMemoryShield, 50, 4, 6);
         shieldToggleValue = pillBox[0];
         shieldRowSubtitle = (TextView) ((LinearLayout) shieldRow.getChildAt(0))
                 .getChildAt(1);
         memoryPage.addView(shieldRow);
-        settingsGroupFirstRow[3] = shieldRow;
-        LinearLayout guardRow = settingsRow("Cache Guard",
+        LinearLayout guardRow = settingsRowH("Cache Guard",
                 CacheGuard.subtitle(),
                 toggleValue(Icons.MEMORY, CacheGuard.isEnabled(this),
                         pillBox),
-                this::toggleCacheGuard);
+                this::toggleCacheGuard, 50, 4, 6);
         guardToggleValue = pillBox[0];
         guardRowSubtitle = (TextView) ((LinearLayout) guardRow.getChildAt(0))
                 .getChildAt(1);
         memoryPage.addView(guardRow);
-        Icons.IconView ramIcon = new Icons.IconView(this, Icons.BROOM,
-                Theme.accent());
-        ramIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
-        memoryPage.addView(settingsRow("Clear RAM",
-                "Close background apps, keep the game in front",
-                ramIcon, this::clearRamFromSettings));
+        // No Save log row here: Settings > App already has
+        // "Save log file" (code123 duplicate removal). Nav chain
+        // is NPU button -> Memory Shield -> Cache Guard -> Back,
+        // no blank stop where the row was.
+        npuCredit2View = text("ColdTune stays MIT \u00b7 Portal 3 NPU experimental",
+                11, Theme.muted(), false);
+        npuCredit2View.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams credit2Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        credit2Lp.topMargin = dp(8);
+        memoryPage.addView(npuCredit2View, credit2Lp);
         settingsPages[3] = memoryPage;
         pages.addView(memoryPage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3264,30 +4036,30 @@ public class MainActivity extends Activity {
         LinearLayout displayPage = settingsGroupPage("Display",
                 "What you see on screen.");
         LinearLayout hudRow = settingsRowH("FPS HUD",
-                "Drag it anywhere over games",
+                "",
                 toggleValue(Icons.HUD, FpsMeter.hudEnabled(this), pillBox),
-                this::toggleFpsHud, 44);
+                this::toggleFpsHud, 46);
         fpsHudToggleValue = pillBox[0];
         displayPage.addView(hudRow);
         settingsGroupFirstRow[4] = hudRow;
         displayPage.addView(settingsRowH("Reset HUD position",
-                "Back to the top-left corner", chevronIcon(), () -> {
+                "", chevronIcon(), () -> {
                     FpsHudService.resetPosition(this);
                     Toast.makeText(this, "HUD position reset.",
                             Toast.LENGTH_SHORT).show();
-                }, 44));
+                }, 46));
         themeRowValue = text(Theme.NAMES[Theme.index()]
                 + (Theme.matchLed() ? " \u00b7 LED" : ""), 13, Theme.accent(), true);
         displayPage.addView(settingsRowH("Theme",
-                "Colors for the app and panel", themeRowValue,
-                () -> openChildSheet(themeSheet, 3), 44));
+                "", themeRowValue,
+                () -> openChildSheet(themeSheet, 3), 46));
         displayPage.addView(settingsRowH("Match LED color",
-                "App accent follows your stick LED",
+                "",
                 toggleValue(Icons.LED, Theme.matchLed(), pillBox),
-                this::toggleMatchLed, 44));
+                this::toggleMatchLed, 46));
         matchLedToggleValue = pillBox[0];
         displayPage.addView(settingsRowH("Animations",
-                "Smooth interface motion",
+                "",
                 toggleValue(Icons.BOLT, animationsPref, pillBox), () -> {
                     animationsPref = !animationsPref;
                     getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
@@ -3299,17 +4071,17 @@ public class MainActivity extends Activity {
                     } catch (Exception ignored) { }
                     reducedMotion = systemOff || !animationsPref;
                     refreshTogglePills();
-                }, 44));
+                }, 46));
         animToggleValue = pillBox[0];
         displayPage.addView(settingsRowH("Show power use",
-                "Watts chip on the main screen",
+                "",
                 toggleValue(Icons.GAUGE, showWattsPref, pillBox), () -> {
                     showWattsPref = !showWattsPref;
                     getSharedPreferences("coldtune_ui", MODE_PRIVATE).edit()
                             .putBoolean("showWatts", showWattsPref).apply();
-                    chips[1].setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
+                    if (wattsText != null) wattsText.setVisibility(showWattsPref ? View.VISIBLE : View.GONE);
                     refreshTogglePills();
-                }, 44));
+                }, 46));
         wattsToggleValue = pillBox[0];
         settingsPages[4] = displayPage;
         pages.addView(displayPage, new FrameLayout.LayoutParams(
@@ -3322,38 +4094,17 @@ public class MainActivity extends Activity {
         Icons.IconView updateIcon = new Icons.IconView(this, Icons.DOWNLOAD,
                 Theme.accent());
         updateIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
-        LinearLayout updateRow = settingsRowH("Check for updates",
+        // One Updates option (code123): Check / Auto check /
+        // Channel live inside the Updates sheet, titles only.
+        LinearLayout updateRow = settingsRowH("Updates",
                 updateRowSubtitleText(), updateIcon,
-                () -> openChildSheet(updateSheet, 4), 44);
+                () -> openChildSheet(updateSheet, 4), 54, 5, 6);
         updateRowSubtitle = (TextView) ((LinearLayout) updateRow.getChildAt(0))
                 .getChildAt(1);
         appPage.addView(updateRow);
         settingsGroupFirstRow[5] = updateRow;
-        appPage.addView(settingsRowH("Auto check for updates",
-                "Once a day, from GitHub releases",
-                toggleValue(Icons.DOWNLOAD, Updater.autoCheck(this),
-                        pillBox), () -> {
-                    boolean on = !Updater.autoCheck(this);
-                    Updater.setAutoCheck(this, on);
-                    refreshUpdateRows();
-                    Toast.makeText(this, on
-                            ? "ColdTune will check for updates once a day."
-                            : "Automatic update checks off.",
-                            Toast.LENGTH_SHORT).show();
-                }, 44));
-        autoCheckToggleValue = pillBox[0];
-        channelValue = text(Updater.channelName(this), 13, Theme.accent(), true);
-        appPage.addView(settingsRowH("Update channel",
-                "Stable, or Beta for pre-releases", channelValue, () -> {
-                    boolean beta = !Updater.betaChannel(this);
-                    Updater.setBetaChannel(this, beta);
-                    pendingRelease = null;
-                    refreshUpdateRows();
-                    Toast.makeText(this, "Update channel: "
-                            + Updater.channelName(this), Toast.LENGTH_SHORT).show();
-                }, 44));
         appPage.addView(settingsRowH("Run setup again",
-                "Welcome and permissions walkthrough", chevronIcon(), () -> {
+                "", chevronIcon(), () -> {
                     sheetTransitionGen++;
                     settingsPageGen++;
                     sheetOpen = false;
@@ -3367,19 +4118,26 @@ public class MainActivity extends Activity {
                     aboutSheet.setVisibility(View.INVISIBLE);
                     updateSheet.setVisibility(View.INVISIBLE);
                     shieldSheet.setVisibility(View.INVISIBLE);
+                    npuSheet.setVisibility(View.INVISIBLE);
                     settingsScrim.setVisibility(View.GONE);
                     gearBtn.setRotation(0f);
                     if (sheetRing != null) sheetRing.reset();
                     if (focusRing != null) focusRing.reset();
                     showSettingsPage(-1, false);
                     showSetup(true);
-                }, 44));
+                }, 54, 5, 6));
+        Icons.IconView ramIcon = new Icons.IconView(this, Icons.BROOM,
+                Theme.accent());
+        ramIcon.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(24)));
+        appPage.addView(settingsRowH("Clear RAM",
+                "",
+                ramIcon, this::clearRamFromSettings, 54, 5, 6));
         appPage.addView(settingsRowH("Save log file",
-                "Create a .log file to share", chevronIcon(),
-                this::copyReport, 44));
+                "", chevronIcon(),
+                this::copyReport, 54, 5, 6));
         appPage.addView(settingsRowH("About ColdTune",
-                "Version 1.0.2-animations2-test · Created by Kenny-PR",
-                chevronIcon(), () -> openChildSheet(aboutSheet, 4), 44));
+                "Version " + Updater.installedVersionName(this) + " (code " + Updater.installedVersionCode(this) + ")\nCreated by Kenny-PR",
+                chevronIcon(), () -> openChildSheet(aboutSheet, 4), 68, 5, 6));
         settingsPages[5] = appPage;
         pages.addView(appPage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -3481,6 +4239,33 @@ public class MainActivity extends Activity {
         statusLp.topMargin = dp(10);
         updateSheet.addView(updateStatusText, statusLp);
 
+        // Other two update controls, titles only; Check now is
+        // footer action. Nav Auto -> Channel -> Check -> Close.
+        TextView[] pillBox = new TextView[1];
+        updateSheet.addView(settingsRowH("Auto check for updates", "",
+                toggleValue(Icons.DOWNLOAD, Updater.autoCheck(this),
+                        pillBox), () -> {
+                    boolean on = !Updater.autoCheck(this);
+                    Updater.setAutoCheck(this, on);
+                    refreshUpdateRows();
+                    Toast.makeText(this, on
+                            ? "ColdTune will check for updates once a day."
+                            : "Automatic update checks off.",
+                            Toast.LENGTH_SHORT).show();
+                }, 54, 6, 8));
+        autoCheckToggleValue = pillBox[0];
+        channelValue = text(Updater.channelName(this), 13, Theme.accent(), true);
+        updateSheet.addView(settingsRowH("Update channel", "",
+                channelValue, () -> {
+                    boolean beta = !Updater.betaChannel(this);
+                    Updater.setBetaChannel(this, beta);
+                    pendingRelease = null;
+                    refreshUpdateRows();
+                    refreshUpdateSheet();
+                    Toast.makeText(this, "Update channel: "
+                            + Updater.channelName(this), Toast.LENGTH_SHORT).show();
+                }, 54, 6, 8));
+
         ScrollView notesScroll = new ScrollView(this);
         // ScrollView is focusable by default; it must never be a
         // ring stop (floating blank, same bug as panel code90).
@@ -3494,7 +4279,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(190));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(118));
         notesLp.topMargin = dp(8);
         updateSheet.addView(notesScroll, notesLp);
 
@@ -3859,7 +4644,6 @@ public class MainActivity extends Activity {
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             labelsLp.leftMargin = dp(14);
             labels.addView(text(Theme.NAMES[i], 15, pal[6], true));
-            labels.addView(text(Theme.SUBS[i], 11, pal[7], false));
             card.addView(labels, labelsLp);
             if (selected) {
                 card.addView(new Icons.IconView(this, Icons.CHECK, pal[4]),
@@ -3886,15 +4670,15 @@ public class MainActivity extends Activity {
         makeFocusable(themeMatchCard, 20f);
         themeMatchCard.setOnClickListener(v -> toggleMatchLed(themeMatchCard));
         themeMatchCard.addView(new Icons.IconView(this, Icons.LED,
-                Theme.accent()), new LinearLayout.LayoutParams(dp(30), dp(30)));
+                Theme.accent()), new LinearLayout.LayoutParams(dp(34), dp(34)));
         LinearLayout matchLabels = new LinearLayout(this);
         matchLabels.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams matchLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         matchLp.leftMargin = dp(14);
         matchLabels.addView(text("Match LED color", 15, Theme.text(), true));
-        matchLabels.addView(text(Theme.matchLed() ? "On · accent follows stick LED"
-                : "Off · accent follows stick LED", 11, Theme.muted(), false));
+        matchLabels.addView(text(Theme.matchLed() ? "On"
+                : "Off", 11, Theme.muted(), false));
         themeMatchCard.addView(matchLabels, matchLp);
         if (Theme.matchLed()) {
             themeMatchCard.addView(new Icons.IconView(this, Icons.CHECK,
@@ -3934,11 +4718,16 @@ public class MainActivity extends Activity {
     }
 
     // ---------- About (premium sheet, morphs from the gear) ----------
+    // Code131 breathing room: 850dp sheet, larger type, 64dp feature
+    // cards with 16-18dp gaps, no safety box (one centered Portal
+    // line). Code125: footer Save log/Close
+    // removed (cut on Portal); only top-right X is focusable,
+    // B/outside tap close too, no blank nav stops.
 
     private void buildAboutSheet() {
         aboutSheet = new LinearLayout(this);
         aboutSheet.setOrientation(LinearLayout.VERTICAL);
-        aboutSheet.setPadding(dp(22), dp(14), dp(22), dp(14));
+        aboutSheet.setPadding(dp(32), dp(18), dp(32), dp(18));
         aboutSheet.setBackground(panelGlass(26));
         aboutSheet.setElevation(dpf(18));
 
@@ -3947,49 +4736,55 @@ public class MainActivity extends Activity {
         hero.setOrientation(LinearLayout.HORIZONTAL);
         hero.setGravity(Gravity.CENTER_VERTICAL);
         aboutGauge = new GaugeView(this);
-        hero.addView(aboutGauge, new LinearLayout.LayoutParams(dp(148), dp(148)));
+        hero.addView(aboutGauge, new LinearLayout.LayoutParams(dp(132), dp(132)));
         LinearLayout heroText = new LinearLayout(this);
         heroText.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams heroTextLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        heroTextLp.leftMargin = dp(24);
+        heroTextLp.leftMargin = dp(28);
         SpannableString name = new SpannableString("ColdTune");
         name.setSpan(new ForegroundColorSpan(Theme.accent()), 4, 8,
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        TextView nameView = text("", 34, Theme.text(), true);
+        TextView nameView = text("", 38, Theme.text(), true);
         nameView.setText(name);
         nameView.setIncludeFontPadding(true);
         heroText.addView(nameView);
-        TextView version = text("Version 1.0.2-animations2-test · AYN Odin2 Portal", 13, Theme.accent2(), true);
+        TextView version = text("Version " + Updater.installedVersionName(this) + " (code " + Updater.installedVersionCode(this) + ") \u00b7 AYN Odin2 Portal", 14, Theme.accent2(), true);
         LinearLayout.LayoutParams versionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         versionLp.topMargin = dp(2);
         heroText.addView(version, versionLp);
-        TextView tagline = text("Cooler. Quieter. Longer.", 18, Theme.accent(), true);
+        TextView tagline = text("Cooler. Quieter. Longer.", 20, Theme.accent(), true);
         LinearLayout.LayoutParams taglineLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        taglineLp.topMargin = dp(8);
+        taglineLp.topMargin = dp(10);
         heroText.addView(tagline, taglineLp);
-        TextView desc = multiText("The Portal doesn't have a quick menu like the Thor — "
-                + "so ColdTune adds one on M1/M2 or L3+R3, with modes, fan, LED and more "
-                + "inside your game.",
-                14, Theme.muted(), false, 3);
-        LinearLayout.LayoutParams descLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        descLp.topMargin = dp(6);
-        heroText.addView(desc, descLp);
         hero.addView(heroText, heroTextLp);
+        // Top-right X: drawn icon, touch + controller (ring landing).
+        aboutCloseBtn = new LinearLayout(this);
+        aboutCloseBtn.setOrientation(LinearLayout.HORIZONTAL);
+        aboutCloseBtn.setGravity(Gravity.CENTER);
+        aboutCloseBtn.setContentDescription("Close");
+        aboutCloseBtn.setBackground(glass(22, Theme.withAlpha(Theme.cardLine(), 120), 1f,
+                Theme.withAlpha(Theme.card(), 170),
+                Theme.withAlpha(Theme.bgBottom(), 150)));
+        aboutCloseBtn.addView(new Icons.IconView(this, Icons.CLOSE, Theme.text()),
+                new LinearLayout.LayoutParams(dp(24), dp(24)));
+        makeFocusable(aboutCloseBtn, 22f);
+        aboutCloseBtn.setOnClickListener(v -> returnToSettingsGroup());
+        LinearLayout.LayoutParams aboutCloseLp = new LinearLayout.LayoutParams(dp(48), dp(48));
+        aboutCloseLp.leftMargin = dp(16);
+        aboutCloseLp.gravity = Gravity.TOP;
+        hero.addView(aboutCloseBtn, aboutCloseLp);
         aboutSheet.addView(hero, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(148)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(132)));
 
         // Feature grid: 2 columns x 3 rows, drawn icons, no emoji.
-        String[][] features = {
-                {"Cold modes + Auto", "Cold to Performance · Auto 30/60/120"},
-                {"Quick panel", "M1/M2, L3+R3 or floating button"},
-                {"Fan + LED sticks", "Quiet to Sport, full RGB colors"},
-                {"FPS HUD", "Tiny FPS, GPU, CPU, RAM and temp"},
-                {"Clear RAM + Cache Guard", "Free memory before games run out"},
-                {"Themes · No root", "Five looks, verified readback"}};
+        // Titles only (Kenjiro code123: no descriptions).
+        String[] features = {
+                "Cold modes + Auto", "Quick panel",
+                "Fan + LED sticks", "FPS HUD",
+                "Clear RAM + Cache Guard", "Themes \u00b7 No root"};
         int[] featureIcons = {Icons.TARGET, Icons.PANEL, Icons.FAN,
                 Icons.HUD, Icons.BROOM, Icons.SUN};
         for (int r = 0; r < 3; r++) {
@@ -4000,85 +4795,71 @@ public class MainActivity extends Activity {
                 LinearLayout card = new LinearLayout(this);
                 card.setOrientation(LinearLayout.HORIZONTAL);
                 card.setGravity(Gravity.CENTER_VERTICAL);
-                card.setPadding(dp(14), dp(8), dp(14), dp(8));
+                card.setPadding(dp(18), dp(12), dp(18), dp(12));
                 card.setBackground(glass(18, Theme.withAlpha(Theme.cardLine(), 70), 1f,
                         Theme.withAlpha(Theme.card(), 120),
                         Theme.withAlpha(Theme.bgBottom(), 100)));
                 card.addView(new Icons.IconView(this, featureIcons[i],
                                 i % 2 == 0 ? Theme.accent() : Theme.accent2()),
-                        new LinearLayout.LayoutParams(dp(26), dp(26)));
+                        new LinearLayout.LayoutParams(dp(30), dp(30)));
                 LinearLayout labels = new LinearLayout(this);
                 labels.setOrientation(LinearLayout.VERTICAL);
                 LinearLayout.LayoutParams labelsLp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                labelsLp.leftMargin = dp(12);
-                labels.addView(text(features[i][0], 15, Theme.text(), true));
-                labels.addView(text(features[i][1], 12, Theme.muted(), false));
+                labelsLp.leftMargin = dp(14);
+                labels.addView(text(features[i], 18, Theme.text(), true));
                 card.addView(labels, labelsLp);
                 LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                         0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
-                if (c > 0) cardLp.leftMargin = dp(10);
+                if (c > 0) cardLp.leftMargin = dp(16);
                 row.addView(card, cardLp);
             }
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
-            rowLp.topMargin = dp(r == 0 ? 12 : 8);
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(64));
+            rowLp.topMargin = dp(r == 0 ? 18 : 16);
             aboutSheet.addView(row, rowLp);
         }
 
-        // Safety note.
-        LinearLayout safety = new LinearLayout(this);
-        safety.setOrientation(LinearLayout.HORIZONTAL);
-        safety.setGravity(Gravity.CENTER_VERTICAL);
-        safety.setPadding(dp(14), dp(8), dp(14), dp(8));
-        safety.setBackground(glass(18, Theme.withAlpha(Theme.accent(), 70), 1f,
-                Theme.withAlpha(Theme.accent(), 26), Theme.withAlpha(Theme.accent2(), 18)));
-        safety.addView(new Icons.IconView(this, Icons.SHIELD, Theme.accent()),
-                new LinearLayout.LayoutParams(dp(26), dp(26)));
-        TextView safetyText = multiText("Confirmed on AYN Odin2 Portal. Odin 2 / Mini may work, "
-                + "not confirmed; other devices not confirmed. Manual modes only lower limits. "
-                + "Not affiliated with AYN.", 12.5f, Theme.muted(), false, 2);
-        LinearLayout.LayoutParams safetyTextLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        safetyTextLp.leftMargin = dp(12);
-        safety.addView(safetyText, safetyTextLp);
-        LinearLayout.LayoutParams safetyLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        safetyLp.topMargin = dp(10);
-        aboutSheet.addView(safety, safetyLp);
+        // Code131: no safety box / empty space. One centered line
+        // replaces the old Confirmed-on box; freed height goes to
+        // larger type and gaps above and below.
+        TextView portalLine = text(
+                "Made for AYN Odin2 Portal only \u00b7 Not affiliated with AYN",
+                14, Theme.muted(), true);
+        portalLine.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams portalLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        portalLp.topMargin = dp(18);
+        aboutSheet.addView(portalLine, portalLp);
 
-        // Footer: credit left, Save log file + Close pinned right.
+        // Footer: credit only (code125; Save log stays Settings > App).
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.HORIZONTAL);
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.addView(text("Created by Kenny-PR", 14, Theme.text(), true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        Button copy = new Button(this);
-        copy.setText("Save log file");
-        stylePillButton(copy, 13);
-        copy.setTextColor(Theme.accent());
-        copy.setBackground(glass(21, Theme.withAlpha(Theme.accent(), 90), 1f,
-                Color.argb(34, 255, 255, 255), Color.argb(18, 255, 255, 255)));
-        makeFocusable(copy, 21f);
-        copy.setOnClickListener(v -> copyReport());
-        footer.addView(copy, new LinearLayout.LayoutParams(dp(150), dp(42)));
-        aboutCloseBtn = new Button(this);
-        aboutCloseBtn.setText("Close");
-        stylePillButton(aboutCloseBtn, 13);
-        aboutCloseBtn.setTextColor(Theme.onAccent());
-        GradientDrawable closeBg = new GradientDrawable(
-                GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{Theme.accent(), Theme.accent2()});
-        closeBg.setCornerRadius(dpf(21));
-        aboutCloseBtn.setBackground(closeBg);
-        makeFocusable(aboutCloseBtn, 21f);
-        aboutCloseBtn.setOnClickListener(v -> returnToSettingsGroup());
-        LinearLayout.LayoutParams aboutCloseLp = new LinearLayout.LayoutParams(dp(120), dp(42));
-        aboutCloseLp.leftMargin = dp(10);
-        footer.addView(aboutCloseBtn, aboutCloseLp);
+        footer.setGravity(Gravity.CENTER);
+        // Code130: explicit lines + wrap-content footer. The old
+        // fixed 32dp footer clipped the credit on Portal; never
+        // ellipsize or cap this text to a fixed height again.
+        footer.setOrientation(LinearLayout.VERTICAL);
+        TextView credit = text("Created by Kenny-PR", 14, Theme.text(), true);
+        credit.setGravity(Gravity.CENTER);
+        credit.setEllipsize(null);
+        footer.addView(credit, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView npuCredit = text(
+                "NPU modules by The412Banner / O3P Tools + yantalibal-null (GPL-2.0)",
+                12, Theme.muted(), false);
+        npuCredit.setGravity(Gravity.CENTER);
+        npuCredit.setEllipsize(null);
+        LinearLayout.LayoutParams npuCreditLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        npuCreditLp.topMargin = dp(4);
+        footer.addView(npuCredit, npuCreditLp);
         LinearLayout.LayoutParams footerLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-        footerLp.topMargin = dp(10);
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        footerLp.topMargin = dp(14);
         aboutSheet.addView(footer, footerLp);
     }
 
@@ -4144,14 +4925,14 @@ public class MainActivity extends Activity {
             if (row == null) continue;
             boolean isSelected = i == selectedMode;
             boolean isActive = i == activeMode;
-            row.setBackground(glass(32,
+            row.setBackground(glass(16,
                     isSelected ? Color.argb(0, 255, 255, 255)
                             : Color.argb(56, 255, 255, 255),
                     isSelected ? 0f : 1f,
                     isSelected ? Color.argb(10, 255, 255, 255) : Color.argb(34, 255, 255, 255),
                     isSelected ? Color.argb(6, 255, 255, 255) : Color.argb(18, 255, 255, 255)));
             Icons.IconView check = checkViews[i];
-            boolean showCheck = isSelected || isActive;
+            boolean showCheck = isActive; // pill = selected, check = active
             check.setVisibility(showCheck ? View.VISIBLE : View.INVISIBLE);
             if (modeIconViews[i] != null) {
                 modeIconViews[i].setTint(isSelected ? Theme.accent()
@@ -4192,7 +4973,12 @@ public class MainActivity extends Activity {
         final View target = modeRows[selectedMode];
         target.post(() -> {
             if (mainModePill == null || target.getWidth() <= 0) return;
-            float toY = target.getTop();
+            // Grid cell position inside mainModeCol: row line top
+            // plus card left within its line.
+            View line = (View) target.getParent();
+            float toX = target.getLeft();
+            float toY = (line != null ? line.getTop() : 0)
+                    + target.getTop();
             float toH = target.getHeight();
             float toW = target.getWidth();
             if (!animate && mainPillAnim != null
@@ -4205,7 +4991,7 @@ public class MainActivity extends Activity {
                     || mainModePill.getAlpha() == 0f;
             prevPillMode = selectedMode;
             if (first || !animate || reducedMotion) {
-                lp.leftMargin = 0;
+                lp.leftMargin = Math.round(toX);
                 lp.topMargin = Math.round(toY);
                 lp.width = Math.round(toW);
                 lp.height = Math.round(toH);
@@ -4213,7 +4999,9 @@ public class MainActivity extends Activity {
                 mainModePill.setAlpha(1f);
                 return;
             }
+            final float fromX = lp.leftMargin;
             final float fromY = lp.topMargin;
+            final float fromW = lp.width > 0 ? lp.width : toW;
             final float fromH = lp.height > 0 ? lp.height : toH;
             mainPillAnim = anim(420);
             mainPillAnim.setFloatValues(0f, 1f);
@@ -4222,10 +5010,10 @@ public class MainActivity extends Activity {
                 float stretch = (float) Math.sin(t * Math.PI) * dpf(6);
                 FrameLayout.LayoutParams p = (FrameLayout.LayoutParams)
                         mainModePill.getLayoutParams();
-                p.leftMargin = 0;
+                p.leftMargin = Math.round(fromX + (toX - fromX) * t);
                 p.topMargin = Math.round(
                         fromY + (toY - fromY) * t - stretch / 2f);
-                p.width = Math.round(toW);
+                p.width = Math.round(fromW + (toW - fromW) * t);
                 p.height = Math.round(
                         fromH + (toH - fromH) * t + stretch);
                 mainModePill.setLayoutParams(p);
@@ -4235,7 +5023,10 @@ public class MainActivity extends Activity {
                 @Override public void onAnimationEnd(Animator a) {
                     FrameLayout.LayoutParams p = (FrameLayout.LayoutParams)
                             mainModePill.getLayoutParams();
-                    p.topMargin = Math.round(target.getTop());
+                    View ln = (View) target.getParent();
+                    p.leftMargin = target.getLeft();
+                    p.topMargin = (ln != null ? ln.getTop() : 0)
+                            + target.getTop();
                     p.width = target.getWidth();
                     p.height = target.getHeight();
                     mainModePill.setLayoutParams(p);
@@ -4463,7 +5254,7 @@ public class MainActivity extends Activity {
         if (merged.isEmpty()) merged = local;
         String report = ModeController.english(
                 TuneEngine.buildReport(this, merged + "\n==== PANEL NAV ====\n" + QuickPanelService.panelNavSummary() + "\n==== FPS ====\n" + FpsMeter.sessionSummary() + "\n" + FpsMeter.diagSummary()))
-                + inputSection();
+                + NpuEnable.reportSection(this) + inputSection();
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         boolean copied = false;
         if (cm != null) {
@@ -4678,7 +5469,18 @@ public class MainActivity extends Activity {
             charging = status == BatteryManager.BATTERY_STATUS_CHARGING
                     || status == BatteryManager.BATTERY_STATUS_FULL;
         }
-        chips[2].setText(pct >= 0 ? pct + "% battery" + (charging ? " · charging" : "") : "— battery");
+        if (batteryTitle != null)
+            batteryTitle.setText(pct >= 0 ? pct + "% battery" : "— battery");
+        if (batterySub != null)
+            batterySub.setText(charging ? "Charging" : "");
+        int ram = RamClear.ramPercent();
+        if (ramText != null)
+            ramText.setText(ram >= 0 ? "RAM " + ram + "%" : "RAM —%");
+        if (ramBar != null) {
+            ramBar.fillFrac = ram >= 0 ? ram / 100f : 0f;
+            ramBar.capFrac = 1f;
+            ramBar.invalidate();
+        }
 
         String watts = "— W";
         try {
@@ -4693,7 +5495,7 @@ public class MainActivity extends Activity {
                 if (w >= 0.1 && w <= 30.0) watts = String.format(Locale.US, "%.1f W", w);
             }
         } catch (Exception ignored) { }
-        chips[1].setText(watts);
+        if (wattsText != null) wattsText.setText(watts);
     }
 
     // ---------- setup flow (approved mockups, 2026-12-28) ----------
@@ -5010,7 +5812,6 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             ctlp.topMargin = dp(5);
             card.addView(cardTitle, ctlp);
-            card.addView(multiText(cardData[i][1], 12.5f, Theme.muted(), false, 2));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.MATCH_PARENT, 1f);
             if (i > 0) clp.leftMargin = dp(12);
@@ -5090,7 +5891,6 @@ public class MainActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             labelsLp.leftMargin = dp(16);
             labels.addView(text(rows[i][0], 17, Theme.text(), true));
-            labels.addView(text(rows[i][1], 13, Theme.muted(), false));
             row.addView(labels, labelsLp);
             permChecks[i] = new CheckCircleView(this);
             row.addView(permChecks[i], new LinearLayout.LayoutParams(dp(36), dp(36)));

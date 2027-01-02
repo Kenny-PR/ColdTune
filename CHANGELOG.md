@@ -4,6 +4,30 @@
 
 ColdTune was created because the AYN Odin2 Portal does not have a quick menu like the Thor. It gives the Portal that missing in-game quick panel with M1/M2, plus tuning that lowers CPU and GPU limits in controlled steps so your Portal can run cooler and quieter, without root. One tap applies a mode, Stock restores your original limits exactly, and everything is verified by reading the values back from the device.
 
+## Changelog — v1.0.4 (stable)
+
+**Helper script:** If Android closes ColdTune while you play, the helper script brings it back and reapplies your mode, HUD, fan, and LED.
+
+### New
+- **NPU button:** Settings › Advanced can turn on Hexagon NPU until restart. Portal 2 firmware .338 confirmed. Portal 3 firmware .259 experimental.
+  - **Credits:** The412Banner / O3P Tools and yantalibal-null / Nexagon. GPL-2.0.
+- **NPU status:** Quick menu shows NPU ON or OFF.
+- **Trigger mapping:** Choose M1 only, M2 only, both, or Off. The other button stays free for your game.
+- **New main screen:** ColdTune logo, temperature, watts, battery, live speeds, RAM, modes, and NPU in one clean dashboard.
+- **Cool-to-heat bars:** Cyan and green when calm. Heat colors only near the limit. Numbers show real live speed.
+
+### Fixed
+- Custom Stock speed no longer gives an error.
+- Brightness and volume bars centered, exact fill, more space above bottom buttons.
+- About version and Created by Kenny-PR no longer cut.
+- Cleaner Settings, titles only, one Updates option.
+
+Made for AYN Odin2 Portal. Portal 3 experimental, not confirmed. Other devices not confirmed.
+
+Created by Kenny-PR. Not affiliated with AYN.
+
+versionCode: 135
+
 ## Changelog — v1.0.3 (stable)
 
 versionCode: 121

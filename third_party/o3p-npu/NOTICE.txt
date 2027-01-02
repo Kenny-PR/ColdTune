@@ -1,0 +1,19 @@
+NPU module by The412Banner / O3P Tools (GPL-2.0)
+
+The npu_enable.ko kernel module, its C source (src/npu_enable.c,
+src/Kbuild) and the upstream enable script (settings/npu-on.sh) in
+this folder come from O3P Tools by The412Banner:
+https://github.com/The412Banner/Odin3Portal-Tools
+(npu-odin2/, commit 04a9c1dec5e46dd8bfeaf2102b46952b13b1f093).
+
+They are licensed under the GNU General Public License, version 2
+(see LICENSE-GPL-2.0.txt in this folder). They are NOT covered by
+ColdTune's MIT license. ColdTune's own code stays MIT; this bundled
+component stays GPL-2.0, with its source included here as the
+license requires.
+
+Method idea credited upstream to yantalibal-null/Nexagon-sm8750.
+
+Module SHA-256 (pinned, verified before every load):
+8b7525e3c3e489db8057a58c3e152e560e540d110ebf8b0e07ce7886532d3b61
+See TESTED.sha256 (upstream).

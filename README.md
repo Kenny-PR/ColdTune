@@ -101,11 +101,10 @@ trigger can be turned on or off in Settings:
   Stable or Beta channel, daily auto-check). Downloads are verified
   and Android confirms every install.
 
-Current stable release: **v1.0.2** (versionCode: 85), with the helper
-script that brings ColdTune back if Android closes it, Memory Shield,
-gentler Cache Guard, organized Settings, panel triggers, a steadier
-FPS HUD, Save log file, and Settings A-button / selection-ring fixes.
-Latest beta before stable: **v1.0.2-beta4** (versionCode: 84).
+Current stable release: **v1.0.4** (versionCode: 135), with the helper
+script that brings ColdTune back if Android closes it, Custom mode,
+a smaller movable numbers-only FPS HUD, animations, and GPU-stuck
+and FPS fixes.
 
 ## Requirements
 
@@ -135,7 +134,7 @@ Android SDK (platform 34, build-tools 34.0.0).
 ```sh
 export ANDROID_HOME=/path/to/android-sdk
 ./build.sh
-# APK: ~/workspace/your_files/coldtune/ColdTune-v1.0.2.apk
+# APK: ~/workspace/your_files/coldtune/coldtune-npu-enable-test.apk
 # Override the output path with OUT=/path/to/ColdTune.apk ./build.sh
 ```
 
@@ -146,6 +145,16 @@ with the same key as previous test builds so they install over them.
 ## Credits
 
 - Created by Kenny-PR.
+- NPU turn-on (Settings > Advanced): Portal 2 `npu_enable.ko`
+  is by [The412Banner / O3P Tools](https://github.com/The412Banner/Odin3Portal-Tools);
+  Portal 3 `enable_cdsp_own.ko` source is by yantalibal-null /
+  Nexagon-sm8750, packaged/tested by The412Banner / O3P Tools.
+  Both are GPL-2.0 and bundled separately in
+  `third_party/o3p-npu/` and `third_party/o3p-npu-portal3/` with
+  source and license; ColdTune's own code stays MIT. Portal 2
+  firmware V1.0.0.338 and Portal 3 firmware V1.0.0.259 only,
+  manual tap only, lasts until restart. Portal 3 NPU is
+  experimental until confirmed through ColdTune on real hardware.
 - The PServer protocol was studied from
   [ClusterTune](https://github.com/AurelioB/ClusterTune) (MIT). ColdTune's
   code is its own; no ClusterTune code was copied wholesale.

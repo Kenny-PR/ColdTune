@@ -17,10 +17,12 @@ import android.text.TextUtils;
  * until the user enables it AND both permissions are granted:
  * overlay (draw over games) + accessibility (hear panel buttons).
  *
- * Triggers (code71, Kenjiro approved): M1/M2 and L3+R3 are
- * independent toggles, both ON by default, so Portal users keep
- * M1/M2 and devices without rear buttons can press both sticks.
- * The floating button is OFF by default. Compatibility is
+ * Triggers (code71, Kenjiro approved; mapping code132): the
+ * rear buttons are one choice - M1 only, M2 only, M1+M2 (the
+ * default) or Off - so the unselected button stays free for
+ * the game. L3+R3 is an independent toggle ON by default for
+ * devices without rear buttons. The floating button is OFF by
+ * default. Compatibility is
  * confirmed on the AYN Odin2 Portal; Odin 2 / Odin 2 Mini are
  * the same hardware family and may work, but are not confirmed;
  * other devices are not confirmed.
@@ -30,6 +32,7 @@ public final class QuickPanel {
     private static final String PREFS = "coldtune_prefs";
     private static final String KEY_ENABLED = "quickPanel";
     private static final String KEY_TRIGGER_M1M2 = "panelTriggerM1M2";
+    private static final String KEY_TRIGGER_MAP = "panelTriggerMap";
     private static final String KEY_TRIGGER_STICKS = "panelTriggerSticks";
     private static final String KEY_TRIGGER_FLOATING = "panelTriggerFloating";
     private static final String KEY_LAST_TRIGGER = "panelLastTrigger";
@@ -52,12 +55,72 @@ public final class QuickPanel {
 
     // ---------- panel triggers ----------
 
-    public static boolean triggerM1M2(Context ctx) {
-        return prefs(ctx).getBoolean(KEY_TRIGGER_M1M2, true);
+    /** Rear-button mapping values (code132). */
+    public static final int MAP_OFF = 0;
+    public static final int MAP_M1 = 1;
+    public static final int MAP_M2 = 2;
+    public static final int MAP_BOTH = 3;
+
+    /**
+     * Which rear button(s) open the panel. Migration from the old
+     * M1/M2 boolean toggle: on (or never set) -> M1+M2, off -> Off.
+     * The migrated value is written back once so the log and every
+     * reader agree; the old boolean is kept in sync on every change
+     * so a downgrade still sees a sane toggle.
+     */
+    public static int triggerMap(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        if (!p.contains(KEY_TRIGGER_MAP)) {
+            int migrated = p.getBoolean(KEY_TRIGGER_M1M2, true)
+                    ? MAP_BOTH : MAP_OFF;
+            p.edit().putInt(KEY_TRIGGER_MAP, migrated).commit();
+            return migrated;
+        }
+        int map = p.getInt(KEY_TRIGGER_MAP, MAP_BOTH);
+        return map >= MAP_OFF && map <= MAP_BOTH ? map : MAP_BOTH;
     }
 
-    public static void setTriggerM1M2(Context ctx, boolean on) {
-        prefs(ctx).edit().putBoolean(KEY_TRIGGER_M1M2, on).commit();
+    public static void setTriggerMap(Context ctx, int map) {
+        int safe = map >= MAP_OFF && map <= MAP_BOTH ? map : MAP_BOTH;
+        prefs(ctx).edit()
+                .putInt(KEY_TRIGGER_MAP, safe)
+                .putBoolean(KEY_TRIGGER_M1M2, safe != MAP_OFF)
+                .commit();
+    }
+
+    public static boolean triggerM1(Context ctx) {
+        int map = triggerMap(ctx);
+        return map == MAP_M1 || map == MAP_BOTH;
+    }
+
+    public static boolean triggerM2(Context ctx) {
+        int map = triggerMap(ctx);
+        return map == MAP_M2 || map == MAP_BOTH;
+    }
+
+    /** True when either rear button opens the panel. */
+    public static boolean triggerM1M2(Context ctx) {
+        return triggerMap(ctx) != MAP_OFF;
+    }
+
+    /** Log/status label: m1-only / m2-only / m1+m2 / off. */
+    public static String triggerMapLabel(Context ctx) {
+        switch (triggerMap(ctx)) {
+            case MAP_M1: return "m1-only";
+            case MAP_M2: return "m2-only";
+            case MAP_BOTH: return "m1+m2";
+            default: return "off";
+        }
+    }
+
+    /** Plain label: M1 only / M2 only / M1 + M2 / Off. */
+    public static String triggerMapText(Context ctx) {
+        switch (triggerMap(ctx)) {
+            case MAP_M1: return "M1 only";
+            case MAP_M2: return "M2 only";
+            case MAP_BOTH: return "M1 + M2";
+            default: return "Off";
+        }
     }
 
     public static boolean triggerSticks(Context ctx) {
@@ -76,7 +139,8 @@ public final class QuickPanel {
         prefs(ctx).edit().putBoolean(KEY_TRIGGER_FLOATING, on).commit();
     }
 
-    /** Last trigger that toggled the panel: m1m2 / l3r3 / floating. */
+    /** Last trigger that toggled the panel: m1 / m2 / m1m2 /
+     *  l3r3 / floating. */
     public static String lastTrigger(Context ctx) {
         return prefs(ctx).getString(KEY_LAST_TRIGGER, "none");
     }
@@ -101,7 +165,10 @@ public final class QuickPanel {
     /** Short trigger summary for status text, e.g. "M1/M2 or L3+R3". */
     public static String triggerSummary(Context ctx) {
         StringBuilder sb = new StringBuilder();
-        if (triggerM1M2(ctx)) sb.append("M1/M2");
+        int map = triggerMap(ctx);
+        if (map == MAP_M1) sb.append("M1");
+        else if (map == MAP_M2) sb.append("M2");
+        else if (map == MAP_BOTH) sb.append("M1+M2");
         if (triggerSticks(ctx)) {
             if (sb.length() > 0) sb.append(" or ");
             sb.append("L3+R3");
@@ -120,7 +187,9 @@ public final class QuickPanel {
                 + ts + " I/PanelTriggers: quickPanel=" + isEnabled(ctx)
                 + " overlay=" + hasOverlay(ctx)
                 + " accessibility=" + hasAccessibility(ctx)
-                + " m1m2=" + triggerM1M2(ctx)
+                + " m1m2Map=" + triggerMapLabel(ctx)
+                + " m1=" + triggerM1(ctx)
+                + " m2=" + triggerM2(ctx)
                 + " l3r3=" + triggerSticks(ctx)
                 + " floating=" + triggerFloating(ctx)
                 + " lastTrigger=" + lastTrigger(ctx)
@@ -160,8 +229,8 @@ public final class QuickPanel {
         boolean access = hasAccessibility(ctx);
         if (overlay && access) {
             return isEnabled(ctx)
-                    ? "Ready · " + triggerSummary(ctx) + " opens and closes it"
-                    : "Ready · turn it on, then use " + triggerSummary(ctx);
+                    ? "Ready · " + triggerSummary(ctx)
+                    : "Ready · " + triggerSummary(ctx);
         }
         if (!overlay && !access) return "Overlay and accessibility permissions missing";
         if (!overlay) return "Permission to show over games missing";

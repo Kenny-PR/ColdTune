@@ -260,7 +260,7 @@ final class CacheGuard {
                     Math.max(0, lastFreedMb), sessionDrops,
                     sessionDrops == 1 ? "" : "s");
         }
-        return "Frees file cache gently before memory runs out";
+        return "No drops yet";
     }
 
     /** Short status for the panel hero / notification. */

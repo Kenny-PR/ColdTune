@@ -177,21 +177,21 @@ final class MemoryShield {
     static String subtitle(Context ctx) {
         if (BUSY.get()) {
             return isEnabled(ctx)
-                    ? "Memory Shield working… verifying with Android"
-                    : "Memory Shield restoring… verifying with Android";
+                    ? "Working…"
+                    : "Restoring…";
         }
         if (!available(ctx)) {
             return "Not available on this device · " + gateReason(ctx);
         }
         String st = state(ctx);
         if (isEnabled(ctx) && "on".equals(st)) {
-            return "On · protected · game and ColdTune stay alive";
+            return "On · protected";
         }
         if ("error".equals(st)) {
             String r = lastResult(ctx);
             return "Error · " + (r.isEmpty() ? "check Copy report" : r);
         }
-        return "Protects ColdTune and your game from Android memory kills";
+        return "Off";
     }
 
     /** Enable after the warning confirm. Async; callback on worker. */

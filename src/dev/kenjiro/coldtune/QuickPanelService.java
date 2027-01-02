@@ -51,7 +51,7 @@ import java.util.Date;
 import java.util.Locale;
 
 /**
- * Quick panel over games. Triggers: M1/M2 rear buttons, L3+R3
+ * Quick panel over games. Triggers: mapped M1/M2 rear button(s), L3+R3
  * both-sticks combo, and an optional floating button (code71).
  *
  * Proven on Kenjiro's Portal (diagnostic 2026-12-28): M1 arrives as
@@ -59,8 +59,9 @@ import java.util.Locale;
  * scan 306) through AccessibilityService key filtering, in launcher
  * and in game. This service intercepts only enabled panel trigger
  * keys, and only while the feature is enabled in Settings and the
- * overlay permission is granted; a single L3 or R3 always passes
- * through to the game, and every other key is untouched. It never
+ * overlay permission is granted; the unselected rear button
+ * (code132 mapping), a single L3 or R3, and every other key
+ * pass through to the game untouched. It never
  * reads window content. When the feature is off or a permission is
  * revoked, all buttons keep their stock behavior.
  *
@@ -171,6 +172,7 @@ public class QuickPanelService extends AccessibilityService {
     private final Icons.IconView[] checkViews = new Icons.IconView[6];
     private final Icons.IconView[] modeIconViews = new Icons.IconView[6];
     private TextView headerClockView;
+    private TextView headerNpuView;
     // Animations2 (code97): temp arc, ticking numbers, fan row
     // icon spin, LED accent crossfade, RAM countdown sweep.
     private Icons.TempArcView tempArcView;
@@ -198,8 +200,6 @@ public class QuickPanelService extends AccessibilityService {
     private TextView gpuFreqValue;
     private TextView cpuFreqNow;
     private TextView gpuFreqNow;
-    private TextView cpuFreqStock;
-    private TextView gpuFreqStock;
     private long lastCpuLimitKhz = -1L;
     private long lastGpuLimitHz = -1L;
     private int lastFreqKey = -1; // mode*10 + Auto step
@@ -349,6 +349,7 @@ public class QuickPanelService extends AccessibilityService {
             if (!panelOpen) return;
             tickCount++;
             updateStats();
+            syncSlidersFromSystem();
             if (!busy && (activeMode < 0 || tickCount % 5 == 0)) refreshActiveMode();
             handler.postDelayed(this, 1000);
         }
@@ -460,6 +461,7 @@ public class QuickPanelService extends AccessibilityService {
         paletteView = null;
         autoCardSub = null;
         headerClockView = null;
+        headerNpuView = null;
         tempArcView = null;
         fanRowIcon = null;
         ledRowIcon = null;
@@ -470,7 +472,6 @@ public class QuickPanelService extends AccessibilityService {
         cpuFreqBar = null; gpuFreqBar = null;
         cpuFreqValue = null; gpuFreqValue = null;
         cpuFreqNow = null; gpuFreqNow = null;
-        cpuFreqStock = null; gpuFreqStock = null;
         lastCpuLimitKhz = -1L; lastGpuLimitHz = -1L; lastFreqKey = -1;
         ledRowValue = null;
         hudButton = null;
@@ -581,18 +582,21 @@ public class QuickPanelService extends AccessibilityService {
         super.onDestroy();
     }
 
-    private static boolean isM1M2(KeyEvent e) {
+    /** 1 = M1, 2 = M2, 0 = neither rear button. */
+    private static int rearButton(KeyEvent e) {
         int scan = e.getScanCode();
-        if (e.getKeyCode() == KEY_M1) return scan == 0 || scan == SCAN_M1;
-        if (e.getKeyCode() == KEY_M2) return scan == 0 || scan == SCAN_M2;
-        return false;
+        if (e.getKeyCode() == KEY_M1)
+            return scan == 0 || scan == SCAN_M1 ? 1 : 0;
+        if (e.getKeyCode() == KEY_M2)
+            return scan == 0 || scan == SCAN_M2 ? 2 : 0;
+        return 0;
     }
 
     @Override protected boolean onKeyEvent(KeyEvent event) {
-        boolean m1m2 = isM1M2(event);
+        int rear = rearButton(event);
         boolean stick = event.getKeyCode() == KEY_L3
                 || event.getKeyCode() == KEY_R3;
-        if (!m1m2 && !stick) return false; // everything else passes through
+        if (rear == 0 && !stick) return false; // everything else passes through
         if (!QuickPanel.isEnabled(this) || !QuickPanel.hasOverlay(this)) {
             // Feature off or permission revoked: panel stops cleanly
             // and every button keeps stock behavior.
@@ -601,14 +605,24 @@ public class QuickPanelService extends AccessibilityService {
             removeFloating();
             return false;
         }
-        if (m1m2) {
-            if (!QuickPanel.triggerM1M2(this)) return false;
+        if (rear != 0) {
+            // Mapping (code132): only the selected button(s) toggle
+            // the panel and are consumed. The unselected button
+            // returns false on DOWN and UP alike, so it reaches
+            // the game completely untouched for its own mapping.
+            boolean selected = rear == 1
+                    ? QuickPanel.triggerM1(this)
+                    : QuickPanel.triggerM2(this);
+            if (!selected) return false;
             if (event.getAction() == KeyEvent.ACTION_DOWN
                     && event.getRepeatCount() == 0) {
-                reviveGuard("M1/M2 press");
-                handler.post(() -> togglePanel("m1m2"));
+                String source = QuickPanel.triggerMap(this)
+                        == QuickPanel.MAP_BOTH ? "m1m2"
+                        : rear == 1 ? "m1" : "m2";
+                reviveGuard("M" + rear + " press");
+                handler.post(() -> togglePanel(source));
             }
-            return true; // consume DOWN+UP so the game never sees M1/M2
+            return true; // consume DOWN+UP so the game never sees it
         }
         // L3/R3: single stick clicks always reach the game; only
         // the both-sticks combo toggles (see PanelTriggerCombo).
@@ -812,6 +826,7 @@ public class QuickPanelService extends AccessibilityService {
         for (View sec : panelSections) sec.animate().cancel();
         autoCardSub = null;
         headerClockView = null;
+        headerNpuView = null;
         tempArcView = null;
         fanRowIcon = null;
         ledRowIcon = null;
@@ -822,7 +837,6 @@ public class QuickPanelService extends AccessibilityService {
         cpuFreqBar = null; gpuFreqBar = null;
         cpuFreqValue = null; gpuFreqValue = null;
         cpuFreqNow = null; gpuFreqNow = null;
-        cpuFreqStock = null; gpuFreqStock = null;
         lastCpuLimitKhz = -1L; lastGpuLimitHz = -1L; lastFreqKey = -1;
         ledRowValue = null;
         hudButton = null;
@@ -877,7 +891,7 @@ public class QuickPanelService extends AccessibilityService {
                     panelParams = null;
                     if (reopenAfterClose) {
                         reopenAfterClose = false;
-                        handler.post(() -> togglePanel("m1m2"));
+                        handler.post(() -> togglePanel(lastPanelSource));
                         return;
                     }
                     // Panel fully gone: a HUD left on (toggled in the
@@ -891,7 +905,7 @@ public class QuickPanelService extends AccessibilityService {
             panelParams = null;
             if (reopenAfterClose) {
                 reopenAfterClose = false;
-                handler.post(() -> togglePanel("m1m2"));
+                handler.post(() -> togglePanel(lastPanelSource));
                 ring = null;
                 return;
             }
@@ -1648,14 +1662,19 @@ public class QuickPanelService extends AccessibilityService {
                 rect.set(0f, 0f, Math.max(limitW, h), h);
                 canvas.drawRoundRect(rect, r, r, paint);
             }
-            // Live fill, full-saturation theme gradient across the
-            // filled width only (main app style) so Sunset/Match
-            // LED stay vivid instead of washing out (code94 photo).
+            // Style 3 cool-to-heat, same as main dashboard:
+            // gradient mapped to white limit line, heat only near cap.
             if (liveFrac >= 0f) {
                 float fillW = Math.max(h, w * liveFrac);
-                paint.setShader(new LinearGradient(0f, 0f,
-                        Math.max(fillW, 1f), 0f,
-                        colorFrom, colorTo, Shader.TileMode.CLAMP));
+                float capX = Math.max(1f, w * Math.max(0.05f, limitFrac));
+                paint.setShader(new LinearGradient(0f, 0f, capX, 0f,
+                        new int[]{Color.rgb(34, 211, 238),
+                                Color.rgb(74, 222, 128),
+                                Color.rgb(250, 204, 21),
+                                Color.rgb(251, 146, 60),
+                                Color.rgb(244, 63, 94)},
+                        new float[]{0f, 0.55f, 0.80f, 0.93f, 1f},
+                        Shader.TileMode.CLAMP));
                 rect.set(0f, 0f, fillW, h);
                 canvas.drawRoundRect(rect, r, r, paint);
                 paint.setShader(null);
@@ -1677,7 +1696,7 @@ public class QuickPanelService extends AccessibilityService {
         }
     }
 
-    /** One frequency row: header (label, limit, now), bar, scale. */
+    /** One frequency row: CPU/GPU + live number, % of Stock right, bar. */
     private LinearLayout buildFreqRow(String label, FreqBarView bar,
                                       boolean cpu) {
         LinearLayout row = new LinearLayout(this);
@@ -1690,7 +1709,7 @@ public class QuickPanelService extends AccessibilityService {
         TextView lab = text(label, 11, Theme.muted(), true);
         lab.setLetterSpacing(0.06f);
         head.addView(lab);
-        TextView value = text("", 13, Theme.text(), true);
+        TextView value = text(cpu ? "\u2014 GHz" : "\u2014 MHz", 13, Theme.text(), true);
         LinearLayout.LayoutParams valueLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         valueLp.leftMargin = dp(8);
@@ -1699,26 +1718,15 @@ public class QuickPanelService extends AccessibilityService {
         now.setGravity(Gravity.END);
         head.addView(now);
         row.addView(head, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(14)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(12));
-        barLp.topMargin = dp(1);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(14));
+        barLp.topMargin = dp(3);
         row.addView(bar, barLp);
-        LinearLayout scale = new LinearLayout(this);
-        scale.setOrientation(LinearLayout.HORIZONTAL);
-        scale.setGravity(Gravity.CENTER_VERTICAL);
-        scale.addView(text("Coolest", 10, Theme.muted(), false),
-                new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView stock = text("", 10, Theme.muted(), false);
-        stock.setGravity(Gravity.END);
-        scale.addView(stock);
-        row.addView(scale, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(10)));
         if (cpu) {
-            cpuFreqValue = value; cpuFreqNow = now; cpuFreqStock = stock;
+            cpuFreqValue = value; cpuFreqNow = now;
         } else {
-            gpuFreqValue = value; gpuFreqNow = now; gpuFreqStock = stock;
+            gpuFreqValue = value; gpuFreqNow = now;
         }
         return row;
     }
@@ -1944,6 +1952,14 @@ public class QuickPanelService extends AccessibilityService {
         logoView.setText(logo);
         head.addView(logoView, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        // Tiny plain NPU status (code134 mockup): dot + ON/OFF
+        // before the clock. No pill, no button, never a nav stop;
+        // turning NPU on stays in Settings > Advanced.
+        headerNpuView = text("\u25cf NPU OFF", 13, Theme.muted(), true);
+        headerNpuView.setPadding(0, 0, dp(14), 0);
+        headerNpuView.setFocusable(false);
+        headerNpuView.setClickable(false);
+        head.addView(headerNpuView);
         head.addView(new Icons.IconView(this, Icons.CLOCK, Theme.muted()),
                 new LinearLayout.LayoutParams(dp(18), dp(18)));
         headerClockView = text("", 13, Theme.muted(), true);
@@ -1962,7 +1978,7 @@ public class QuickPanelService extends AccessibilityService {
         // frequency rows 70 (CPU 33 + gap 4 + GPU 33). Whole
         // panel: head 24 + hero 141 (with margin) + MODE label
         // 17 + modes 136 + Fan 49 + LED 49 + sliders 53 +
-        // actions 43 = 512 in a ~486 interior (footer removed
+        // actions 54 = 521 in a ~486 interior (footer removed
         // code94, Auto/Custom share a row), so
         // modes end at 318 (fully visible on open) and only the
         // bottom actions follow-scroll, as in code92.
@@ -2034,12 +2050,12 @@ public class QuickPanelService extends AccessibilityService {
         cpuFreqBar = new FreqBarView(this, Theme.accent(), Theme.accent2());
         gpuFreqBar = new FreqBarView(this, Theme.accent2(),
                 Theme.blend(Theme.accent2(), Theme.text(), 0.45f));
-        LinearLayout cpuFreqRow = buildFreqRow("CPU limit", cpuFreqBar, true);
+        LinearLayout cpuFreqRow = buildFreqRow("CPU", cpuFreqBar, true);
         LinearLayout.LayoutParams cpuFreqLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(37));
         cpuFreqLp.topMargin = dp(5);
         hero.addView(cpuFreqRow, cpuFreqLp);
-        LinearLayout gpuFreqRow = buildFreqRow("GPU limit", gpuFreqBar, false);
+        LinearLayout gpuFreqRow = buildFreqRow("GPU", gpuFreqBar, false);
         LinearLayout.LayoutParams gpuFreqLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(37));
         gpuFreqLp.topMargin = dp(4);
@@ -2058,8 +2074,8 @@ public class QuickPanelService extends AccessibilityService {
         updateFrequencyBars(true);
 
         content.addView(sectionLabel("MODE"));
-        String[] subs = {"Coolest", "Everyday balance",
-                "Fastest manual", "No limits"};
+        // Code124: mode cards title only; Auto/Custom keep values.
+        String[] subs = {"", "", "", ""};
         // Gliding pill stack: pill behind cards, cards on top.
         modeStack = new FrameLayout(this);
         modePill = new View(this);
@@ -2159,7 +2175,13 @@ public class QuickPanelService extends AccessibilityService {
         actions.addView(actionButtons[3], openLp);
         LinearLayout.LayoutParams actionsLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
-        actionsLp.topMargin = dp(3);
+        // Breathing room under the sliders (Kenjiro code129):
+        // pill-to-actions was 3dp while LED-to-pill reads ~19dp
+        // (5 margin + 14 bubble reserve), so the bottom buttons
+        // crowded the bars. 12dp balances the column; content
+        // grows 9dp and follow-scroll settles flush at the end,
+        // so nothing clips and touch scroll still reaches it.
+        actionsLp.topMargin = dp(12);
         content.addView(actions, actionsLp);
 
         // No panel footer (Kenjiro code94): no "Cold Active",
@@ -2219,7 +2241,7 @@ public class QuickPanelService extends AccessibilityService {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // Whole tree, every open: main ScrollView, Fan/LED submenus
         // and any nested view lose their bars before first draw.
-        // Content is ~512dp of sections in a ~486dp interior, so
+        // Content is ~521dp of sections in a ~486dp interior, so
         // the bottom actions start below the fold: stick/D-pad
         // moves follow-scroll them into view (scrollPanelToShow).
         buildPanelNavGraph();
@@ -2599,6 +2621,8 @@ public class QuickPanelService extends AccessibilityService {
         checkViews[mode] = check;
         card.addView(top);
         TextView subView = text(subtitle, 10, Theme.muted(), false);
+        if (subtitle == null || subtitle.isEmpty())
+            subView.setVisibility(View.GONE);
         if (mode == TuneEngine.MODE_CUSTOM) customCardSub = subView;
         if (mode == TuneEngine.MODE_AUTO) {
             autoCardSub = subView;
@@ -2732,8 +2756,14 @@ public class QuickPanelService extends AccessibilityService {
         bubble.post(() -> {
             View parent = (View) bubble.getParent();
             if (parent == null) return;
-            float x = (parent.getWidth() - bubble.getWidth())
+            // Bubble center sits over the fill edge (the knob
+            // centerline), clamped so it never leaves the pill.
+            float inset = dpf(1.5f);
+            float edge = inset + (parent.getWidth() - inset * 2f)
                     * Math.max(0, Math.min(100, percent)) / 100f;
+            float x = Math.max(0f, Math.min(
+                    parent.getWidth() - bubble.getWidth(),
+                    edge - bubble.getWidth() / 2f));
             bubble.setTranslationX(x);
         });
         boolean animate = QuickPanel.animationsEnabled(this);
@@ -2899,27 +2929,21 @@ public class QuickPanelService extends AccessibilityService {
         if (gpuLimit <= 0) gpuLimit = stockGpu;
         if (snap || cpuLimit != lastCpuLimitKhz) {
             lastCpuLimitKhz = cpuLimit;
-            cpuFreqValue.setText(String.format(Locale.US,
-                    "%.2f GHz \u00b7 %d%% of Stock",
-                    cpuLimit / 1_000_000.0,
+            cpuFreqNow.setText(String.format(Locale.US,
+                    "%d%% of Stock",
                     Math.round(cpuLimit * 100.0 / stockCpu)));
-            cpuFreqStock.setText(String.format(Locale.US,
-                    "%.2f GHz Stock", stockCpu / 1_000_000.0));
             cpuFreqBar.setLimit((float) cpuLimit / stockCpu, snap);
-            cpuFreqBar.setContentDescription("CPU limit "
-                    + cpuFreqValue.getText());
+            cpuFreqBar.setContentDescription("CPU "
+                    + cpuFreqNow.getText());
         }
         if (snap || gpuLimit != lastGpuLimitHz) {
             lastGpuLimitHz = gpuLimit;
-            gpuFreqValue.setText(String.format(Locale.US,
-                    "%d MHz \u00b7 %d%% of Stock",
-                    gpuLimit / 1_000_000,
+            gpuFreqNow.setText(String.format(Locale.US,
+                    "%d%% of Stock",
                     Math.round(gpuLimit * 100.0 / stockGpu)));
-            gpuFreqStock.setText(String.format(Locale.US,
-                    "%d MHz Stock", stockGpu / 1_000_000));
             gpuFreqBar.setLimit((float) gpuLimit / stockGpu, snap);
-            gpuFreqBar.setContentDescription("GPU limit "
-                    + gpuFreqValue.getText());
+            gpuFreqBar.setContentDescription("GPU "
+                    + gpuFreqNow.getText());
         }
     }
 
@@ -2937,21 +2961,19 @@ public class QuickPanelService extends AccessibilityService {
         long stockGpu = TuneEngine.stockGpu();
         if (live[0] > 0) {
             cpuFreqBar.setLive((float) live[0] / stockCpu);
-            cpuFreqNow.setText(String.format(Locale.US,
-                    "live %.2f GHz", live[0] / 1_000_000.0));
-            cpuFreqNow.setVisibility(View.VISIBLE);
+            cpuFreqValue.setText(String.format(Locale.US,
+                    "%.2f GHz", live[0] / 1_000_000.0));
         } else {
             cpuFreqBar.setLive(-1f);
-            cpuFreqNow.setVisibility(View.INVISIBLE);
+            cpuFreqValue.setText("\u2014 GHz");
         }
         if (live[1] > 0) {
             gpuFreqBar.setLive((float) live[1] / stockGpu);
-            gpuFreqNow.setText(String.format(Locale.US,
-                    "live %d MHz", live[1] / 1_000_000));
-            gpuFreqNow.setVisibility(View.VISIBLE);
+            gpuFreqValue.setText(String.format(Locale.US,
+                    "%d MHz", live[1] / 1_000_000));
         } else {
             gpuFreqBar.setLive(-1f);
-            gpuFreqNow.setVisibility(View.INVISIBLE);
+            gpuFreqValue.setText("\u2014 MHz");
         }
     }
 
@@ -3106,7 +3128,7 @@ public class QuickPanelService extends AccessibilityService {
         root.addView(head, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
 
-        String[] subs = {"Lowest fan noise", "Automatic balance", "Maximum cooling"};
+        String[] subs = {"", "", ""};
         for (int i = 0; i < 3; i++) {
             final int idx = i;
             LinearLayout row = new LinearLayout(this);
@@ -3119,7 +3141,6 @@ public class QuickPanelService extends AccessibilityService {
             LinearLayout labels = new LinearLayout(this);
             labels.setOrientation(LinearLayout.VERTICAL);
             labels.addView(text(FAN_NAMES[i], 17, Theme.text(), true));
-            labels.addView(text(subs[i], 12, Theme.muted(), false));
             row.addView(labels, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             Icons.IconView check = new Icons.IconView(this, Icons.CHECK, Theme.accent());
@@ -3292,14 +3313,6 @@ public class QuickPanelService extends AccessibilityService {
                         ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(head, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
-        TextView intro = text("Start from a mode, then move the limits. "
-                + "Snaps to real Portal steps, never above Stock.",
-                12, Theme.muted(), false);
-        LinearLayout.LayoutParams introLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        introLp.topMargin = dp(2);
-        root.addView(intro, introLp);
 
         customCpuBar = makeSeekBar(0);
         customCpuBar.setMax(TuneEngine.CUSTOM_CPU_STEPS - 1);
@@ -4167,6 +4180,7 @@ public class QuickPanelService extends AccessibilityService {
     private class IconSlider extends SeekBar {
         final boolean sun;
         boolean locked;
+        boolean syncing;
         private float visual;
         private boolean dragging;
         private ValueAnimator visualAnim;
@@ -4199,6 +4213,31 @@ public class QuickPanelService extends AccessibilityService {
                 }
                 invalidate();
             });
+        }
+
+        /** Reflect the real system value without writing it back. */
+        void syncFromSystem(int progress) {
+            if (dragging) return;
+            int p = Math.max(0, Math.min(100, progress));
+            if (p == getProgress()) {
+                visual = p / 100f;
+                invalidate();
+                return;
+            }
+            syncing = true;
+            try {
+                setProgress(p);
+            } finally {
+                syncing = false;
+            }
+        }
+
+        @Override protected void onSizeChanged(int w, int h,
+                int oldw, int oldh) {
+            super.onSizeChanged(w, h, oldw, oldh);
+            // Focus scaleY grows around the exact pill centerline.
+            setPivotX(w / 2f);
+            setPivotY(h / 2f);
         }
 
         @Override public synchronized void setProgress(int progress) {
@@ -4259,55 +4298,70 @@ public class QuickPanelService extends AccessibilityService {
             float w = getWidth();
             float h = getHeight();
             float inset = dpf(1.5f);
-            RectF track = new RectF(inset, inset, w - inset, h - inset);
-            float radius = track.height() / 2f;
+            // One exact centerline for pill, track, fill, edge
+            // knob, icon and locked dot, at every value/theme.
+            float cy = h / 2f;
+            float trackH = Math.max(0f, h - inset * 2f);
+            RectF track = new RectF(inset, cy - trackH / 2f,
+                    w - inset, cy + trackH / 2f);
+            float radius = trackH / 2f;
             boolean active = isFocused() || dragging;
 
-            // Unfilled track.
+            // Unfilled track: dark enough that the saturated fill
+            // proportion reads at a glance (the old pale track
+            // washed the fill out and hid the real value).
             paint.setShader(null);
             paint.setStyle(Paint.Style.FILL);
             paint.setShadowLayer(active ? dpf(9) : 0, 0, 0,
                     Theme.withAlpha(Theme.accent(), 150));
-            paint.setColor(Color.argb(56, 255, 255, 255));
+            paint.setColor(Color.argb(34, 255, 255, 255));
             canvas.drawRoundRect(track, radius, radius, paint);
             paint.setShadowLayer(0, 0, 0, 0);
 
-            // Aurora fill, at least one pill-cap wide so it reads as a pill.
-            float fillW = Math.max(track.height(),
+            // Fill is exactly proportional to the real value.
+            // No minimum pill-cap width: at 5% the fill is 5% of
+            // the pill, not a full orange icon segment (code128
+            // photo: both sliders looked stuck at the icon cap).
+            float fillW = Math.max(0f,
                     Math.min(track.width(), track.width() * visual));
             RectF fill = new RectF(track.left, track.top,
                     track.left + fillW, track.bottom);
-            paint.setShader(new LinearGradient(track.left, 0, track.right, 0,
-                    Theme.accent(), Theme.accent2(), Shader.TileMode.CLAMP));
-            paint.setColor(Color.WHITE);
-            canvas.save();
-            canvas.clipRect(fill);
-            canvas.drawRoundRect(track, radius, radius, paint);
-            canvas.restore();
-            paint.setShader(null);
+            if (fillW > 0f) {
+                paint.setShader(new LinearGradient(track.left, cy,
+                        track.right, cy,
+                        Theme.accent(), Theme.accent2(),
+                        Shader.TileMode.CLAMP));
+                paint.setColor(Color.WHITE);
+                canvas.save();
+                canvas.clipRect(fill);
+                canvas.drawRoundRect(track, radius, radius, paint);
+                canvas.restore();
+                paint.setShader(null);
+            }
 
             // Subtle border + integrated edge highlight (no thumb knob).
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(dpf(1f));
             paint.setColor(Color.argb(active ? 130 : 64, 255, 255, 255));
             canvas.drawRoundRect(track, radius, radius, paint);
-            if (visual > 0.03f && visual < 0.985f) {
+            if (fillW > dpf(10) && visual < 0.985f) {
                 paint.setStrokeWidth(dpf(2.4f));
                 paint.setStrokeCap(Paint.Cap.ROUND);
                 paint.setColor(Color.argb(200, 255, 255, 255));
                 float x = fill.right - dpf(3.5f);
-                canvas.drawLine(x, track.top + dpf(7), x,
-                        track.bottom - dpf(7), paint);
+                canvas.drawLine(x, cy - dpf(7), x, cy + dpf(7), paint);
             }
 
-            // Icon inside the left end, contrasted against fill and track.
-            float cx = track.left + track.height() / 2f;
-            float cy = h / 2f;
-            drawIcon(canvas, cx, cy, Theme.text());
-            canvas.save();
-            canvas.clipRect(fill);
-            drawIcon(canvas, cx, cy, Theme.onAccent());
-            canvas.restore();
+            // Icon centered in the left cap on the same centerline,
+            // contrasted against fill and track.
+            float cx = track.left + trackH / 2f;
+            drawIcon(canvas, cx, cy, Theme.accent());
+            if (fillW > 0f) {
+                canvas.save();
+                canvas.clipRect(fill);
+                drawIcon(canvas, cx, cy, Theme.onAccent());
+                canvas.restore();
+            }
 
             if (locked) {
                 // Small amber dot: permission needed, no text.
@@ -4325,6 +4379,33 @@ public class QuickPanelService extends AccessibilityService {
         }
     }
 
+    /**
+     * Keep both pills on the real system values while the panel is
+     * open (hardware volume keys, auto-brightness, AYN settings).
+     * Sync never writes back: listeners check IconSlider.syncing.
+     */
+    private void syncSlidersFromSystem() {
+        if (brightnessBar != null) {
+            try {
+                int current = Settings.System.getInt(getContentResolver(),
+                        Settings.System.SCREEN_BRIGHTNESS, 128);
+                brightnessBar.syncFromSystem(
+                        Math.round(current * 100f / 255f));
+            } catch (Exception ignored) { }
+        }
+        if (volumeBar != null) {
+            AudioManager am =
+                    (AudioManager) getSystemService(AUDIO_SERVICE);
+            if (am != null) {
+                int max = am.getStreamMaxVolume(
+                        AudioManager.STREAM_MUSIC);
+                int cur = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+                volumeBar.syncFromSystem(
+                        max > 0 ? Math.round(cur * 100f / max) : 0);
+            }
+        }
+    }
+
     private View buildBrightness() {
         int current = 128;
         try {
@@ -4336,6 +4417,7 @@ public class QuickPanelService extends AccessibilityService {
         if (QuickPanel.hasWriteSettings(this)) {
             bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
                 @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                    if (bar.syncing) return;
                     if (fromUser) showSliderBubble(0, p);
                     try {
                         Settings.System.putInt(getContentResolver(),
@@ -4373,6 +4455,7 @@ public class QuickPanelService extends AccessibilityService {
                 max > 0 ? Math.round(cur * 100f / max) : 0, "Volume");
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                if (bar.syncing) return;
                 if (fromUser) showSliderBubble(1, p);
                 if (am == null) return;
                 am.setStreamVolume(AudioManager.STREAM_MUSIC,
@@ -4541,8 +4624,29 @@ public class QuickPanelService extends AccessibilityService {
         }, "coldtune-quick-detect").start();
     }
 
+    /** Header NPU status from the shared read-only probe. */
+    private void refreshHeaderNpu() {
+        if (headerNpuView == null) return;
+        NpuEnable.Status s = NpuEnable.status();
+        boolean on = s.probed && s.on;
+        headerNpuView.setText(on ? "\u25cf NPU ON" : "\u25cf NPU OFF");
+        headerNpuView.setTextColor(on
+                ? Color.rgb(74, 222, 128) : Theme.muted());
+        headerNpuView.setContentDescription(on ? "NPU ON" : "NPU OFF");
+        NpuEnable.refreshAsync(this, () -> handler.post(() -> {
+            if (headerNpuView == null) return;
+            NpuEnable.Status now = NpuEnable.status();
+            boolean nowOn = now.probed && now.on;
+            headerNpuView.setText(nowOn ? "\u25cf NPU ON" : "\u25cf NPU OFF");
+            headerNpuView.setTextColor(nowOn
+                    ? Color.rgb(74, 222, 128) : Theme.muted());
+            headerNpuView.setContentDescription(nowOn ? "NPU ON" : "NPU OFF");
+        }));
+    }
+
     private void updateStats() {
         if (tempArcView == null) return;
+        refreshHeaderNpu();
         refreshHudButton();
         Thermal.Reading temp = Thermal.read(this);
         Intent batt = null;

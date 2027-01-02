@@ -647,6 +647,20 @@ public final class TuneEngine {
         return false;
     }
 
+    /** Real cap validation (code126): a cap must be a real
+     *  scaling_available_frequencies step, EXCEPT the proven Portal
+     *  Stock original for that policy. Policy3 Stock cap 2803200 is
+     *  the captured AYN original and exact Stock readback, yet its
+     *  available table ends at 2707200, so Custom's top tuple was
+     *  refused. Only that exact Stock value is exempt; every other
+     *  cap (modes, Auto, lower Custom steps) must be a table step.
+     *  No clamp: the exact requested cap is written and read back. */
+    private static boolean capIsRealStep(int i, String avail, long cap) {
+        if (listContains(avail, cap)) return true;
+        return !isOp3() && i >= 0 && i < STOCK_CAPS.length
+                && cap == STOCK_CAPS[i];
+    }
+
     private static final java.util.concurrent.ConcurrentHashMap<String, String>
             propCache = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -1143,7 +1157,7 @@ public final class TuneEngine {
             if (cap <= 0 || cap > capLimit
                     || (floor > 0 && floor != Long.MAX_VALUE && cap < floor)
                     || (sn.vals[i][0] > 0 && sn.vals[i][0] > cap)
-                    || (sn.avail[i] != null && !listContains(sn.avail[i], cap)
+                    || (sn.avail[i] != null && !capIsRealStep(i, sn.avail[i], cap)
                         && cap != STOCK_PRIME_ALT)) return false;
         }
         return true;
@@ -1252,6 +1266,26 @@ public final class TuneEngine {
         Detection d = new Detection();
         Snapshot sn = readSnapshot(ctx);
         long[][] vals = sn.vals;
+        // Persisted Custom wins first (code126): Custom top tuple
+        // is exact Stock CPU, and with GPU 680 its readback is
+        // identical to Stock. The user's persisted Custom choice
+        // is the only thing that tells them apart, so exact Custom
+        // + persisted Custom stays Custom, never cleared to Stock.
+        // Without persisted Custom, identical caps read as Stock.
+        // Custom chosen by the user wins over a preset with the
+        // same values: exact Custom caps + persisted Custom is
+        // Custom, even if it equals Cold/Balanced/Performance.
+        if (CUSTOM_ID.equals(s.activeModeId) && exactCustom(ctx, vals)) {
+            boolean recovered = recoverOriginalsForMode(s, sn);
+            if (recovered) {
+                d.detail = "Recovered Stock originals after lost/corrupt state. "
+                        + capsLine(vals);
+                persistState(ctx, s);
+            }
+            d.kind = Detected.MODE;
+            d.mode = MODE_CUSTOM;
+            return d;
+        }
         // Exact Stock caps first (Portal 2: 2.016/2.803/2.956-or-3.187
         // GHz + GPU 680): Stock regardless of mins, tables, or lost
         // originals. Prime 3187200 normalizes to 2956800 in originals.
@@ -1268,20 +1302,6 @@ public final class TuneEngine {
                 }
                 if (changed) persistState(ctx, s);
             }
-            return d;
-        }
-        // Custom chosen by the user wins over a preset with the
-        // same values: exact Custom caps + persisted Custom is
-        // Custom, even if it equals Cold/Balanced/Performance.
-        if (CUSTOM_ID.equals(s.activeModeId) && exactCustom(ctx, vals)) {
-            boolean recovered = recoverOriginalsForMode(s, sn);
-            if (recovered) {
-                d.detail = "Recovered Stock originals after lost/corrupt state. "
-                        + capsLine(vals);
-                persistState(ctx, s);
-            }
-            d.kind = Detected.MODE;
-            d.mode = MODE_CUSTOM;
             return d;
         }
         int m = matchMode(vals, s);
@@ -1426,7 +1446,8 @@ public final class TuneEngine {
                 if (!listContains(sn.avail[i], floor(i))) {
                     return "El piso de " + clusterNames()[i] + " no está en sus frecuencias disponibles.";
                 }
-                if (!listContains(sn.avail[i], effectiveModeCaps(mode, loadState(ctx))[i])) {
+                if (!capIsRealStep(i, sn.avail[i],
+                        effectiveModeCaps(mode, loadState(ctx))[i])) {
                     return "El techo de " + MODE_NAMES[mode] + " para " + clusterNames()[i]
                             + " no está en sus frecuencias disponibles. No aplico nada.";
                 }
@@ -2050,7 +2071,8 @@ public final class TuneEngine {
 
     /**
      * Apply one Auto ladder step. Hard safety: every CPU cap must be a
-     * real available frequency at/below Stock and at/above the floor;
+     * real available frequency (or the proven Portal Stock original,
+     * code126) at/below Stock and at/above the floor;
      * GPU must be a real step at/below 680 MHz. Never overclocks.
      * Originals captured only from Stock, never recaptured mid-Auto.
      * Verified by polled exact readback; on failure the caller falls
@@ -2226,7 +2248,7 @@ public final class TuneEngine {
                 return "Unexpected cores in " + clusterNames()[i] + ": " + rel;
             if (!listContains(sn.avail[i], floor(i)))
                 return "Floor missing for " + clusterNames()[i] + ".";
-            if (!listContains(sn.avail[i], caps[i]))
+            if (!capIsRealStep(i, sn.avail[i], caps[i]))
                 return "Cap " + caps[i] + " is not an available frequency for "
                         + clusterNames()[i] + ". Nothing applied.";
             long min = sn.vals[i][0], max = sn.vals[i][1];
@@ -2863,6 +2885,7 @@ public final class TuneEngine {
         sb.append(QuickPanel.reportSection(ctx));
         sb.append(RevivalWatchdog.reportSection(ctx));
         sb.append(MemoryShield.reportSection(ctx));
+        sb.append(NpuEnable.reportSection(ctx));
 
         File dir = filesDir(ctx);
         if (dir != null) {
